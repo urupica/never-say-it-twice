@@ -1,6 +1,7 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "Kevin Bauer" },
+  "description": "Single-plugin marketplace for the Never say it twice challenge.",
   "plugins": [
     {
       "name": "never-say-it-twice",
