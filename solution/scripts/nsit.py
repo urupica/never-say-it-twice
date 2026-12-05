@@ -37,8 +37,12 @@ UNTIL_TYPES = ("date", "merged", "exists", "gone", "manual")
 
 # --------------------------------------------------------------------------- helpers
 
+def today_date():
+    return datetime.date.today()
+
+
 def today():
-    return datetime.date.today().isoformat()
+    return today_date().isoformat()
 
 
 def git(project, *args):
@@ -95,6 +99,7 @@ def path_matches(rel, pattern):
         return rel == base or rel.startswith(base + "/")
     return (fnmatch.fnmatchcase(rel, pattern)
             or fnmatch.fnmatchcase(rel, pattern.replace("/**/", "/"))
+            or (pattern.startswith("**/") and fnmatch.fnmatchcase(rel, pattern[3:]))
             or (pattern.endswith("/**") and rel == pattern[:-3]))
 
 
@@ -105,7 +110,8 @@ def static_prefix(pattern):
         if any(c in part for c in "*?["):
             break
         parts.append(part)
-    return "/".join(p for p in parts if p not in ("", "."))
+    prefix = "/".join(p for p in parts if p not in ("", "."))
+    return "/" + prefix if pattern.strip().startswith("/") and prefix else prefix
 
 
 # --------------------------------------------------------------------------- secrets
@@ -123,18 +129,22 @@ SECRET_RES = [re.compile(p) for p in (
     r"\b[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*['\"]?[^\s'\"$<{]{8,}",
 )]
 TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+WORD_RE = re.compile(r"[A-Z]?[a-z]{3,}")
+WORDY = 0.55  # paths and identifiers are mostly words; random keys almost never are
 
 
 def looks_random(tok):
-    return (any(c.isupper() for c in tok) and any(c.islower() for c in tok)
-            and any(c.isdigit() for c in tok))
+    """A long token mixing upper case, lower case and digits that is not mostly made of words."""
+    if not (any(c.isupper() for c in tok) and any(c.islower() for c in tok) and any(c.isdigit() for c in tok)):
+        return False
+    return sum(len(w) for w in WORD_RE.findall(tok)) / float(len(tok)) < WORDY
 
 
 def env_values(project):
     """Values from the project's .env files, so that none of them is ever stored."""
     values = set()
     for root, dirs, files in os.walk(project):
-        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "venv", "vendor")]
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "venv", ".env", "vendor")]
         if root[len(project):].count(os.sep) > 2:
             dirs[:] = []
         for name in files:
@@ -145,7 +155,11 @@ def env_values(project):
                     for line in f:
                         if "=" not in line or line.lstrip().startswith("#"):
                             continue
-                        v = line.split("=", 1)[1].strip().strip("'\"")
+                        v = line.split("=", 1)[1].strip()
+                        if v[:1] in ("'", '"'):
+                            v = v[1:].split(v[0], 1)[0]
+                        else:
+                            v = v.split(" #", 1)[0].strip()
                         if len(v) >= 16 or (len(v) >= 8 and not v.isalpha()):
                             values.add(v)
             except OSError:
@@ -192,6 +206,8 @@ def load(project):
             data = json.load(f)
     except FileNotFoundError:
         data = {}
+    if not isinstance(data, dict) or not isinstance(data.get("entries", []), list):
+        raise ValueError("%s is not a never-say-it-twice memory file" % mem_path(project))
     data.setdefault("version", 1)
     data.setdefault("next_id", 1)
     data.setdefault("entries", [])
@@ -298,7 +314,7 @@ def check_until(project, e):
     t, v = u.get("type"), u.get("value", "")
     if t == "date":
         try:
-            if datetime.date.today() >= datetime.date.fromisoformat(v):
+            if today_date() >= datetime.date.fromisoformat(v):
                 return "the date %s has come" % v
         except ValueError:
             pass
@@ -326,12 +342,13 @@ def existing_refs(project, text, scope):
         cand = (m.group(1) or m.group(2)).rstrip("/.,;:")
         if "://" in cand or not cand:
             continue
-        if os.path.exists(os.path.join(project, cand)) and cand not in refs:
-            refs.append(cand)
+        rel = to_rel(project, cand)
+        if rel and rel != "." and os.path.exists(os.path.join(project, rel)) and rel not in refs:
+            refs.append(rel)
     for pat in scope or []:
-        base = static_prefix(pat)
-        if base and os.path.exists(os.path.join(project, base)) and base not in refs:
-            refs.append(base)
+        rel = to_rel(project, static_prefix(pat))
+        if rel and rel != "." and os.path.exists(os.path.join(project, rel)) and rel not in refs:
+            refs.append(rel)
     return refs
 
 
@@ -367,25 +384,23 @@ def hook_session_start(data, project):
         save_state(data.get("session_id"), st)
 
     mem = load(project)
-    ended, stale, changed = [], [], False
+    before = json.dumps(mem, sort_keys=True)
+    ended, stale = [], []
     for e in active(mem):
         reason = check_until(project, e)
         if reason:
             e.update(status="expired", ended=today(), ended_reason=reason)
             ended.append(e)
-            changed = True
             continue
         s = stale_reason(project, e)
         if s and e.get("status") != "stale":
             e.update(status="stale", stale_reason=s)
-            changed = True
         elif not s and e.get("status") == "stale":
             e["status"] = "active"
             e.pop("stale_reason", None)
-            changed = True
         if e.get("status") == "stale":
             stale.append(e)
-    if changed and os.path.exists(mem_path(project)):
+    if json.dumps(mem, sort_keys=True) != before and os.path.exists(mem_path(project)):
         save(project, mem)
 
     live = [e for e in active(mem) if e.get("status") == "active"]
@@ -513,9 +528,24 @@ def hook_pre_tool(data, project):
         emit("PreToolUse", "\n".join(notes))
 
 
+def contains_run(longer, shorter):
+    n = len(shorter)
+    return any(longer[i:i + n] == shorter for i in range(len(longer) - n + 1))
+
+
 def similar_cmd(a, b):
-    ta, tb = a.split()[:2], b.split()[:2]
-    return a != b and (ta == tb or difflib.SequenceMatcher(None, a, b).ratio() >= 0.6)
+    """Could command b be the working version of failed command a?"""
+    ta, tb = a.split(), b.split()
+    if a == b or not ta or not tb:
+        return False
+    if ta[0] != tb[0]:
+        # A different program only counts as a wrapper around the same command: uv run, npx, cd x && ...
+        short, long_ = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+        return contains_run(long_, short)
+    if ta[:2] == tb[:2] or len(ta) == 1 or len(tb) == 1:
+        return True
+    # Same program, different arguments: close enough (pytest tests -> pytest test/), not git push -> git status.
+    return difflib.SequenceMatcher(None, " ".join(ta[1:]), " ".join(tb[1:])).ratio() >= 0.6
 
 
 def hook_post_tool(data, project):
@@ -539,7 +569,7 @@ def hook_post_tool(data, project):
     cmd = (data.get("tool_input") or {}).get("command", "") if data.get("tool_name") == "Bash" else ""
     if cmd and "nsit.py" not in cmd:
         for f in list(st["failures"]):
-            if similar_cmd(f["cmd"], redact(cmd, project)):
+            if similar_cmd(f["cmd"], redact(cmd, project)[:200]):
                 st["failures"].remove(f)
                 notes.append("Earlier `%s` failed (%s) and now `%s` worked. If that is how this project really "
                              "works, record a lesson so the next session gets it right the first time: "
@@ -594,7 +624,15 @@ def parse_until(s):
     t, _, v = (s or "").partition(":")
     if t not in UNTIL_TYPES:
         t, v = "manual", s
-    return {"type": t, "value": v.strip()}
+    v = (v or "").strip()
+    if not v:
+        sys.exit("--until needs a value, e.g. date:2026-12-31, merged:<branch>, exists:<path>, gone:<path>")
+    if t == "date":
+        try:
+            datetime.date.fromisoformat(v)
+        except ValueError:
+            sys.exit("--until date must be YYYY-MM-DD, not %r" % v)
+    return {"type": t, "value": v}
 
 
 def parse_block(s):
@@ -610,8 +648,10 @@ def parse_block(s):
 
 
 def cmd_add(a, project):
+    if not (a.text or "").strip():
+        sys.exit("--text is empty.")
     scope = [s.strip() for item in (a.scope or []) for s in item.split(",") if s.strip()]
-    fields = [a.text, a.why, a.until, a.block] + scope
+    fields = [a.text, a.why, a.who, a.until, a.block] + scope
     for f in fields:
         why = find_secret(f, project)
         if why:
@@ -696,6 +736,13 @@ def main(argv):
     sub.add_parser("path", help="print where the memory file is")
     a = p.parse_args(argv)
     project = find_project(a.project)
+    try:
+        return run_cli(a, project)
+    except ValueError as exc:  # includes invalid JSON
+        sys.exit("never-say-it-twice: cannot read the memory file: %s" % exc)
+
+
+def run_cli(a, project):
     if a.cmd == "add":
         cmd_add(a, project)
     elif a.cmd == "list":
