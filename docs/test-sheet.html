@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plugin test sheet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@700&family=Red+Hat+Text:wght@400;500;600&display=swap">
+<style>
+/* VOICE: a working test protocol, calm and exact; the results are the only colour.
+   IDEA: a lab test sheet: one numbered line per test, a pass/fail mark, room to write.
+   PICTURE: the sheet itself, under a band whose tally bar fills green and red as you go.
+   COLOUR and TYPE: oxford blue band, white sheet, green pass, red fail; Red Hat Display + Red Hat Text.
+   LAYOUT: band with title and tally, then one section per level, each test a row with its notes below. */
+:root{color-scheme:light dark;
+  --bg:light-dark(#f4f6fa,#0b1220);--sheet:light-dark(#fff,#111a2e);--ink:light-dark(#14213d,#e7ecf5);
+  --muted:light-dark(#5b6782,#9aa6bf);--line:light-dark(#dfe4ee,#24304a);--band:light-dark(#0b1f4b,#070f26);
+  --pass:#1e8e3e;--pass-bg:light-dark(#e7f5ec,#10301d);--fail:#d93025;--fail-bg:light-dark(#fdecea,#3a1616);
+  --todo:light-dark(#cfd6e3,#33405c);--accent:#e0115f}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Red Hat Text",system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Red Hat Display",system-ui,sans-serif;font-weight:700;line-height:1.05;margin:0;text-wrap:balance}
+.band{background:var(--band);color:#fff;padding:clamp(24px,4vw,48px) max(5vw,16px) 28px}
+.wrap{max-width:1040px;margin:0 auto}
+h1{font-size:clamp(30px,4.4vw,44px)}
+.sub{color:#c9d3ea;margin:8px 0 22px;max-width:62ch}
+.sub code{color:#fff}
+.tally{display:flex;height:14px;border-radius:7px;overflow:hidden;background:rgba(255,255,255,.16)}
+.tally i{display:block;height:100%;transition:width .3s ease}
+.tally .p{background:#34a853}.tally .f{background:#ea4335}
+.counts{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:10px;font-size:15px;color:#e3e9f6}
+.counts b{font-size:18px;color:#fff}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:18px}
+.chip{font:600 14px "Red Hat Text",sans-serif;min-height:40px;padding:0 14px;border-radius:20px;border:1px solid rgba(255,255,255,.35);
+  background:transparent;color:#fff;cursor:pointer}
+.chip[aria-pressed=true]{background:#fff;color:var(--band);border-color:#fff}
+.chip:focus-visible,.mark:focus-visible,textarea:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.status{margin-left:auto;font-size:14px;color:#c9d3ea}
+main{padding:24px max(5vw,16px) 64px}
+section{margin:0 auto 22px;max-width:1040px;background:var(--sheet);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+section h2{font-size:20px;padding:16px 18px 12px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
+section h2 small{font:500 14px "Red Hat Text",sans-serif;color:var(--muted)}
+.row{display:grid;grid-template-columns:2.6em minmax(0,1fr) auto;gap:4px 12px;padding:14px 18px;border-top:1px solid var(--line);
+  border-left:5px solid transparent;transition:background .2s ease}
+.row:first-of-type{border-top:0}
+.row.pass{background:var(--pass-bg);border-left-color:var(--pass)}
+.row.fail{background:var(--fail-bg);border-left-color:var(--fail)}
+.num{font:700 17px "Red Hat Display",sans-serif;color:var(--muted);padding-top:9px}
+.title{padding-top:8px;font-weight:600}
+.vary{display:inline-block;margin-left:8px;font:500 13px "Red Hat Text",sans-serif;color:var(--muted);white-space:nowrap}
+.marks{display:flex;gap:8px}
+.mark{width:44px;height:44px;border-radius:10px;border:2px solid var(--line);background:var(--sheet);color:var(--muted);
+  font:700 22px/1 system-ui,sans-serif;cursor:pointer}
+.mark.ok:hover{border-color:var(--pass);color:var(--pass)}.mark.no:hover{border-color:var(--fail);color:var(--fail)}
+.mark.ok[aria-pressed=true]{background:var(--pass);border-color:var(--pass);color:#fff}
+.mark.no[aria-pressed=true]{background:var(--fail);border-color:var(--fail);color:#fff}
+textarea{grid-column:2/4;width:100%;min-height:44px;resize:vertical;font:16px/1.45 "Red Hat Text",sans-serif;color:var(--ink);
+  background:light-dark(#fbfcfe,#0d1527);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+.row.pass textarea,.row.fail textarea{background:var(--sheet)}
+.overall .row{grid-template-columns:minmax(0,1fr)}.overall textarea{grid-column:1;min-height:88px}
+.overall label{font-weight:600}
+.empty{max-width:1040px;margin:0 auto 22px;color:var(--muted);text-align:center;display:none}
+[hidden]{display:none!important}
+@media(max-width:600px){.row{grid-template-columns:2em minmax(0,1fr)}.marks{grid-column:2}.textarea,textarea{grid-column:1/3}.status{margin-left:0;width:100%}}
+@media(prefers-reduced-motion:reduce){.tally i,.row{transition:none}}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <h1>Plugin test sheet</h1>
+  <p class="sub">The 25 tests from <code>docs/try-it.md</code>. Mark each one passed or failed and note what happened; click a mark again to clear it.</p>
+  <div class="tally" aria-hidden="true"><i class="p" id="barP"></i><i class="f" id="barF"></i></div>
+  <div class="counts" id="counts"></div>
+  <div class="tools" role="group" aria-label="Show">
+    <button class="chip" data-f="all" aria-pressed="true">All</button>
+    <button class="chip" data-f="todo" aria-pressed="false">Not tried</button>
+    <button class="chip" data-f="pass" aria-pressed="false">Passed</button>
+    <button class="chip" data-f="fail" aria-pressed="false">Failed</button>
+    <button class="chip" id="copy">Copy as Markdown</button>
+    <span class="status" id="status" role="status">Loading saved results…</span>
+  </div>
+</div></header>
+<main id="sheet"></main>
+<script>
+{
+const LEVELS=[
+ ["Level 1: it is there","",[[1,"The plugin is loaded"],[2,"An empty memory"]]],
+ ["Level 2: remember and recall","job 1",[[3,"A decision made in passing is kept"],[4,"It comes back in a new session"],[5,"Ordinary prompts are left alone"],[6,"You can record explicitly"]]],
+ ["Level 3: keep it clean and never keep a secret","job 5",[[7,"The same rule twice is refused"],[8,"A changed mind replaces, it doesn't contradict"],[9,"Secrets are refused"]]],
+ ["Level 4: only where it belongs","job 3",[[10,"A rule for one folder"],[11,"It shows up only there, once per session"],[12,"Context resets bring the reminder back"]]],
+ ["Level 5: stop it being broken again","job 6",[[13,"Warn, warn, then block (file edits)"],[14,"A blocked command (Bash)"],[15,"A blocked read also covers searches"]]],
+ ["Level 6: rules that end","job 2",[[16,"Ending on a date"],[17,"Ending when a file appears or goes away"],[18,"Ending when a branch is merged (git repos only, optional)"],[19,"Stale when the code moves"],[20,"Retiring by hand"]]],
+ ["Level 7: learn from what went wrong","job 4",[[21,"A failure followed by a fix becomes a lesson"],[22,"Secrets in failed commands aren't kept"]]],
+ ["Level 8: robustness","",[[23,"A folder without git"],[24,"A broken memory file never breaks the session"],[25,"Hand edits are respected"]]]];
+const VARY=new Set([3,8,10,20,21]);
+const OVERALL=[["worked","What worked well"],["broke","What broke or surprised me"],["ideas","Ideas to extend the plugin"]];
+const ALL=LEVELS.flatMap(l=>l[2]);
+const key=n=>"t"+String(n).padStart(2,"0");
+const state={};ALL.forEach(([n])=>state[key(n)]={result:null,notes:""});
+const overall={worked:"",broke:"",ideas:""};
+const $=s=>document.querySelector(s),sheet=$("#sheet"),statusEl=$("#status");
+let db=null,local=false,filter="all";
+
+sheet.innerHTML=LEVELS.map(([title,job,items])=>`<section data-level><h2>${title}${job?`<small>${job}</small>`:""}</h2>${
+  items.map(([n,t])=>`<div class="row" data-k="${key(n)}"><span class="num">${n}</span>
+  <span class="title">${t}${VARY.has(n)?'<span class="vary">may vary</span>':""}</span>
+  <span class="marks"><button class="mark ok" data-r="pass" aria-pressed="false" aria-label="Test ${n} passed" title="Passed">✓</button><button class="mark no" data-r="fail" aria-pressed="false" aria-label="Test ${n} failed" title="Failed">✗</button></span>
+  <textarea rows="1" aria-label="Notes for test ${n}" placeholder="Notes: what happened, what to improve"></textarea></div>`).join("")}</section>`).join("")+
+  `<p class="empty" id="empty">No tests match this filter.</p><section class="overall"><h2>Overall findings and ideas</h2>${
+  OVERALL.map(([k,l])=>`<div class="row" data-o="${k}"><label for="o-${k}">${l}</label><textarea id="o-${k}"></textarea></div>`).join("")}</section>`;
+
+const rowOf=k=>sheet.querySelector(`.row[data-k="${k}"]`);
+function paint(k){const r=rowOf(k),s=state[k];
+  r.classList.toggle("pass",s.result==="pass");r.classList.toggle("fail",s.result==="fail");
+  r.querySelectorAll(".mark").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.r===s.result)));
+  const ta=r.querySelector("textarea");if(document.activeElement!==ta&&!timers[k]){ta.value=s.notes;grow(ta)}}
+function paintOverall(){OVERALL.forEach(([k])=>{const ta=$("#o-"+k);if(document.activeElement!==ta&&!timers["o-"+k]){ta.value=overall[k];grow(ta)}})}
+function grow(ta){ta.style.height="auto";ta.style.height=Math.max(44,ta.scrollHeight+2)+"px"}
+function tally(){const v=Object.values(state),p=v.filter(s=>s.result==="pass").length,f=v.filter(s=>s.result==="fail").length,t=v.length;
+  $("#barP").style.width=p/t*100+"%";$("#barF").style.width=f/t*100+"%";
+  $("#counts").innerHTML=`<span><b>${p}</b> passed</span><span><b>${f}</b> failed</span><span><b>${t-p-f}</b> not tried</span><span>of ${t}</span>`;
+  applyFilter()}
+function applyFilter(){let shown=0;
+  sheet.querySelectorAll("section[data-level]").forEach(sec=>{let any=false;
+    sec.querySelectorAll(".row").forEach(r=>{const res=state[r.dataset.k].result;
+      const ok=filter==="all"||(filter==="todo"?!res:res===filter);r.hidden=!ok;if(ok){any=true;shown++}});sec.hidden=!any});
+  $("#empty").style.display=shown?"none":"block"}
+function paintAll(){Object.keys(state).forEach(paint);paintOverall();tally()}
+
+// Saving: one write at a time per document, the latest state each time.
+const timers={},busy={},again={};
+const docBody=id=>id==="overall"?{...overall,updated:new Date().toISOString()}:{...state[id],updated:new Date().toISOString()};
+function say(t){statusEl.textContent=t}
+async function write(id){
+  if(!db){if(local)saveLocal();return}
+  if(busy[id]){again[id]=true;return}
+  busy[id]=true;say("Saving…");
+  try{await db.doc("results/"+id).set(docBody(id));say("All changes saved")}
+  catch(e){if(e&&e.code==="unavailable"){await new Promise(r=>setTimeout(r,800+Math.random()*800));
+      try{await db.doc("results/"+id).set(docBody(id));say("All changes saved")}catch(_){say("Not saved: can't reach storage")}}
+    else if(e&&e.code==="quota_exceeded")say("Not saved: storage is full");
+    else say("Not saved: this view can't write")}
+  busy[id]=false;if(again[id]){again[id]=false;write(id)}}
+function later(tk,id){clearTimeout(timers[tk]);say("Typing…");timers[tk]=setTimeout(()=>{delete timers[tk];write(id)},700)}
+function saveLocal(){try{localStorage.setItem("nsit-test-sheet",JSON.stringify({state,overall}));say("Saved in this browser only")}catch(_){say("Not saved")}}
+function loadLocal(){try{const d=JSON.parse(localStorage.getItem("nsit-test-sheet")||"null");if(!d)return;
+  for(const k in d.state)if(state[k]&&d.state[k])state[k]={result:["pass","fail"].includes(d.state[k].result)?d.state[k].result:null,notes:String(d.state[k].notes||"")};
+  for(const k in overall)overall[k]=String((d.overall||{})[k]||"")}catch(_){}}
+
+sheet.addEventListener("click",e=>{const b=e.target.closest(".mark");if(!b)return;
+  const k=b.closest(".row").dataset.k,s=state[k];s.result=s.result===b.dataset.r?null:b.dataset.r;paint(k);tally();write(k)});
+sheet.addEventListener("input",e=>{const ta=e.target;if(ta.tagName!=="TEXTAREA")return;grow(ta);
+  const r=ta.closest(".row");if(r.dataset.k){state[r.dataset.k].notes=ta.value;later(r.dataset.k,r.dataset.k)}
+  else{overall[r.dataset.o]=ta.value;later("o-"+r.dataset.o,"overall")}});
+document.querySelectorAll(".chip[data-f]").forEach(c=>c.addEventListener("click",()=>{filter=c.dataset.f;
+  document.querySelectorAll(".chip[data-f]").forEach(x=>x.setAttribute("aria-pressed",String(x===c)));applyFilter()}));
+$("#copy").addEventListener("click",async()=>{
+  const mark=r=>r==="pass"?"[x] PASS":r==="fail"?"[x] FAIL":"[ ]";
+  const md=LEVELS.map(([t,j,items])=>`## ${t}\n\n`+items.map(([n,title])=>{const s=state[key(n)];
+    return `- ${mark(s.result)} ${n}. ${title}`+(s.notes.trim()?`\n  ${s.notes.trim().replace(/\n/g,"\n  ")}`:"")}).join("\n")).join("\n\n")+
+    "\n\n## Overall findings and ideas\n\n"+OVERALL.map(([k,l])=>`**${l}:** ${overall[k].trim()}`).join("\n\n")+"\n";
+  try{await navigator.clipboard.writeText(md);say("Copied as Markdown")}catch(_){say("Copy isn't allowed here")}});
+
+paintAll();
+const loadTimer=setTimeout(()=>say("Can't reach saved results yet"),10000);
+(async()=>{
+  const use=window.claude&&window.claude.use;db=use?await window.claude.use("db"):null;
+  if(!db){clearTimeout(loadTimer);local=true;loadLocal();paintAll();say("Saved in this browser only");return}
+  db.collection("results").onSnapshot(snap=>{
+    for(const d of snap.docs){const v=d.data()||{};
+      if(d.id==="overall"){for(const k in overall)if(!timers["o-"+k])overall[k]=typeof v[k]==="string"?v[k]:""}
+      else if(state[d.id]&&!timers[d.id]&&!busy[d.id])state[d.id]={result:["pass","fail"].includes(v.result)?v.result:null,notes:typeof v.notes==="string"?v.notes:""}}
+    paintAll();
+    if(!snap.metadata.fromCache){clearTimeout(loadTimer);if(statusEl.textContent.startsWith("Loading")||statusEl.textContent.startsWith("Can't"))say("All changes saved")}
+  },()=>{clearTimeout(loadTimer);say("Saved results can't be loaded")});
+})();
+}
+</script>
+</body>
+</html>
