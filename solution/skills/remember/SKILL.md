@@ -46,6 +46,8 @@ nsit add --kind rule|decision|lesson --text "<one sentence, imperative>" --why "
 - When the user changes their mind about a rule, use `--replaces rN` with the new rule.
 - `nsit list` shows what is remembered. `nsit retire rN --reason "…"` ends an entry whose condition is met or that the user says no longer applies.
 - When the session context lists entries that ended or may be stale, tell the user in one line. Then update or retire them as they decide.
+- After `add`, read the "Related" lines it prints. If an entry says otherwise, retire it. If a `CLAUDE.md` line says otherwise, or the session context lists it as stale, propose an edit to that line, so the instructions never contradict each other.
+- When the user corrects you ("I told you…", "that's wrong"), record the correct way, so they never have to say it a third time.
 
 ## Never store secrets
 

@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -435,6 +436,12 @@ class TestFindSecret(Base):
         self.assertEqual(nsit.find_secret("the key is %s" % RANDOM_TOKEN, self.project),
                          "it holds a long random-looking string")
 
+    def test_an_env_value_is_named_as_such_even_when_a_pattern_also_matches(self):
+        # e2e step 9: "the demo token is demo-1234-abcd" also matches "token is X"; the .env answer is more useful.
+        self.write(".env", "DEMO_TOKEN=demo-1234-abcd\n")
+        self.assertEqual(nsit.find_secret("the demo token is demo-1234-abcd", self.project),
+                         "it holds a value from one of the project's .env files")
+
     def test_env_value_is_found_without_being_repeated(self):
         self.write(".env", "PAYMENT_KEY=pay_live_1234abcd\n")
         reason = nsit.find_secret("prod uses pay_live_1234abcd", self.project)
@@ -541,6 +548,43 @@ class TestPathsAreNotSecrets(Base):
         self.assertEqual(nsit.random_parts("/home/" + RANDOM_TOKEN), [RANDOM_TOKEN])
         self.assertEqual(nsit.random_parts("/srv/" + RANDOM_TOKEN), ["/srv/" + RANDOM_TOKEN])  # unsure: whole
         self.assertEqual(nsit.random_parts("src/components/UserProfileCard"), [])
+
+
+class TestSecretsInWordsAndFlags(Base):
+    """Short secrets said in words or passed as command-line flags (found in the edge-case review)."""
+
+    SECRETS = (("the staging password is hunter2", "hunter2"),
+               ("db password: Sup3rS3cret!", "Sup3rS3cret!"),
+               ("the api key is AbCd1234efgh", "AbCd1234efgh"),
+               ("token: 9f8e7d6c5b4a", "9f8e7d6c5b4a"),
+               ("mysql -u root -pSup3rS3cret shop", "Sup3rS3cret"),
+               ("psql --password=Sup3r9 db", "Sup3r9"),
+               ("sshpass -p hunter2 ssh box", "hunter2"),
+               ("curl -u admin:Passw0rd123 http://localhost:9", "Passw0rd123"),
+               ("Authorization: Basic " + "YWRtaW46" + "cGFzc3dvcmQ=", "cGFzc3dvcmQ="))
+
+    def test_they_are_refused_and_redacted(self):
+        for text, value in self.SECRETS:
+            with self.subTest(text=text):
+                self.assertEqual(nsit.find_secret(text, self.project), "it matches a key/token pattern")
+                self.assertNotIn(value, nsit.redact(text, self.project))
+
+    def test_add_refuses_them_in_any_field(self):
+        self.assertIn("Not saved", str(self.cli("add", "--text", "Connect to staging", "--why",
+                                                "the staging password is hunter2")[1]))
+        self.assertFalse(os.path.exists(self.mem_file()))
+
+    def test_prose_about_secrets_is_not_a_secret(self):
+        for text in ("the password is required", "the password is rotated weekly", "the token is stored in Vault",
+                     "the secret is in 1Password", "password: $DB_PASSWORD", "token: see the wiki",
+                     "the access key is set per environment", "the password is in the vault, named DB_PASS",
+                     "Use `mkdir -p build/out` first", "cp -pr assets dist", "git log -p --stat",
+                     "Run `npm test -- --passWithNoTests`", "curl -u $USER http://x"):
+            with self.subTest(text=text):
+                self.assertIsNone(nsit.find_secret(text, self.project))
+
+    def test_redaction_keeps_the_rest_of_the_command(self):
+        self.assertEqual(nsit.redact("curl -u admin:Passw0rd123 http://x", self.project), "curl [redacted] http://x")
 
 
 # ================================================================================ store
@@ -1587,7 +1631,7 @@ class TestHooksJson(unittest.TestCase):
         seen = set()
         for event, groups in config["hooks"].items():
             self.assertIn(event, ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-                                  "PostToolUseFailure"))
+                                  "PostToolUseFailure", "Stop", "SessionEnd"))
             for group in groups:
                 for h in group["hooks"]:
                     m = re.search(r'nsit\.py" hook (\S+)$', h["command"])
@@ -1603,6 +1647,185 @@ class TestHooksJson(unittest.TestCase):
         for event in ("PreToolUse", "PostToolUse"):
             tools = set(config["hooks"][event][0]["matcher"].split("|"))
             self.assertTrue(set(nsit.WRITE_TOOLS + nsit.SEARCH_TOOLS + ("Bash", "Read")) <= tools, event)
+
+
+class TestScratchFilesEndWithTheSession(Base):
+    """Only memory.json outlives a session (found in the edge-case review)."""
+
+    def test_session_end_removes_the_sessions_file(self):
+        nsit.save_state("s1", {"shown": [], "pending": {}, "failures": [{"cmd": "x", "err": "y"}]})
+        nsit.save_state("s2", {"shown": [], "pending": {}, "failures": []})
+        self.hook("session-end", {"session_id": "s1", "reason": "exit"})
+        self.assertFalse(os.path.exists(nsit.state_path("s1")))
+        self.assertTrue(os.path.exists(nsit.state_path("s2")))                # other sessions untouched
+        self.hook("session-end", {"session_id": "s1"})                       # already gone: fine
+
+    def test_session_start_prunes_old_files_of_crashed_sessions(self):
+        for sid in ("old", "recent", "me"):
+            nsit.save_state(sid, {"shown": [], "pending": {}, "failures": []})
+        old = time.time() - nsit.STATE_MAX_AGE - 60
+        os.utime(nsit.state_path("old"), (old, old))
+        os.utime(nsit.state_path("me"), (old, old))
+        with open(os.path.join(self.state_dir, "notes.txt"), "w") as f:
+            f.write("not ours")
+        os.utime(os.path.join(self.state_dir, "notes.txt"), (old, old))
+        self.hook("session-start", {"session_id": "me", "source": "resume"})
+        self.assertEqual(sorted(os.listdir(self.state_dir)), ["me.json", "notes.txt", "recent.json"])
+
+
+class TestCorrectionsAndTheStopSafetyNet(Base):
+    """Corrections are nudged too, and a nudged decision that wasn't recorded gets one more ask at Stop."""
+
+    def stop(self, sid="s1", active=False, last="Done: I switched the install script to pnpm."):
+        out, err = io.StringIO(), io.StringIO()
+        os.environ["CLAUDE_PROJECT_DIR"] = self.project
+        payload = {"session_id": sid, "stop_hook_active": active, "cwd": self.project, "last_assistant_message": last}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(nsit.run_hook("stop"), 0)
+        text = out.getvalue().strip()
+        return json.loads(text) if text else None
+
+    def prompt(self, text, sid="s1"):
+        return self.context("prompt", {"prompt": text, "session_id": sid})
+
+    def test_corrections_get_the_nudge(self):
+        for text in ("I told you to use pnpm", "No, that's wrong, tests go in test/", "you forgot the -q flag",
+                     "please stop adding comments", "Actually, double quotes are fine", "use tabs instead",
+                     "That's wrong", "no. use pnpm"):
+            with self.subTest(text=text):
+                self.assertIn("record it with the `remember` skill", self.prompt(text))
+
+    def test_ordinary_prompts_dont(self):
+        for text in ("What does this function do?", "Fix the failing test in cart.py", "Run the tests",
+                     "Explain the wrong output", "No problem, continue", "now do the same for orders"):
+            with self.subTest(text=text):
+                self.assertEqual(self.prompt(text), "")
+        self.assertEqual(os.listdir(self.state_dir), [])                     # nothing written for them
+
+    def test_stop_asks_once_when_nothing_was_recorded(self):
+        self.prompt("I told you to use pnpm")
+        out = self.stop()
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("nothing was recorded", out["reason"])
+        self.assertIsNone(self.stop())                                       # once only
+
+    def test_stop_stays_quiet_when_it_was_recorded_or_refused(self):
+        self.prompt("I told you to use pnpm")
+        self.hook("post-tool", {"tool_name": "Bash", "tool_use_id": "t1",
+                                "tool_input": {"command": 'python3 "/p/nsit.py" add --text "Use pnpm"'}})
+        self.assertIsNone(self.stop())
+        self.prompt("we decided to keep tabs")
+        self.hook("post-failure", {"tool_name": "Bash", "error": "Not saved: it repeats [r1]",
+                                   "tool_input": {"command": 'python3 "/p/nsit.py" add --text "Keep tabs"'}})
+        self.assertIsNone(self.stop())
+
+    def test_stop_stays_quiet_after_an_ordinary_prompt_or_when_already_continuing(self):
+        self.prompt("I told you to use pnpm")
+        self.prompt("What does this function do?")                           # the flag covers the latest prompt
+        self.assertIsNone(self.stop())
+        self.prompt("I told you to use pnpm")
+        self.assertIsNone(self.stop(active=True))                            # never loops
+        self.assertIsNone(self.stop())
+        self.prompt("/remember always use pnpm")                             # slash commands are left alone
+        self.assertIsNone(self.stop())
+
+    def test_stop_stays_quiet_when_claude_already_spoke_about_keeping_it(self):
+        # e2e step 9: Claude declined to store a secret and said so; a second ask only added a redundant message.
+        for last in ("I won't save that key to project memory.", "Noted for next time: [r4] Use pnpm.",
+                     "I'll keep it in mind for this session only; nothing recorded.", "Not worth remembering."):
+            with self.subTest(last=last):
+                self.prompt("I told you to use pnpm")
+                self.assertIsNone(self.stop(last=last))
+                self.assertIsNone(self.stop())                               # and the flag is gone
+        self.prompt("I told you to use pnpm")
+        self.assertEqual(self.stop(last="")["decision"], "block")            # nothing said: ask
+
+    def test_recorded(self):
+        self.assertTrue(nsit.recorded('python3 "/x/nsit.py" add --text "a"'))
+        self.assertTrue(nsit.recorded('python3 "/x/nsit.py" retire r1 --reason "b"'))
+        self.assertFalse(nsit.recorded('python3 "/x/nsit.py" list'))
+        self.assertFalse(nsit.recorded("git add ."))
+        self.assertFalse(nsit.recorded(""))
+
+
+class TestStaleInstructionLines(Base):
+    """CLAUDE.md lines naming files that are gone are reported at session start (found in the edge-case review)."""
+
+    def start(self):
+        return self.context("session-start", {"source": "startup"})
+
+    def test_a_line_naming_a_moved_script_is_reported(self):
+        self.write("scripts/make.sh")
+        self.write("CLAUDE.md", "# Project\n\n- Build with `./scripts/build.sh` before committing.\n- Use pnpm.\n")
+        ctx = self.start()
+        self.assertIn("These instruction lines may be stale", ctx)
+        self.assertIn('CLAUDE.md:3 names `scripts/build.sh`, which no longer exists: "- Build with', ctx)
+        self.assertNotIn("CLAUDE.md:4", ctx)
+        self.assertFalse(os.path.exists(self.mem_file()))                    # reporting writes nothing
+
+    def test_other_instruction_files_too_and_at_most_five(self):
+        self.write("src/app.py")
+        self.write(os.path.join(".claude", "CLAUDE.md"), "Entry point: src/main.py\n")
+        self.write("CLAUDE.local.md", "".join("- see src/gone%d.py\n" % i for i in range(8)))
+        ctx = self.start()
+        self.assertIn(".claude/CLAUDE.md:1 names `src/main.py`", ctx)
+        self.assertEqual(ctx.count("which no longer exists"), 5)
+
+    def test_existing_example_and_command_text_is_left_alone(self):
+        self.write("scripts/build.sh")
+        self.write("CLAUDE.md", "\n".join((
+            "- Build with `./scripts/build.sh`.",                 # exists
+            "- Docs would live in docs/guide.md",                  # docs/ isn't a folder here: an example
+            "- Run `npm install`, then `pytest -q`",               # commands, not paths
+            "- Install with /plugin install x@y and see https://example.com/a/b",
+            "- Output goes to node_modules/.cache/x and .claude/nsit/memory.json",
+            "- Clone it to ~/projects/app or /tmp/app",
+            "- Name files like <name>/index.ts or src/*.py", "")))
+        self.assertNotIn("may be stale", self.start())
+
+    def test_no_instruction_files(self):
+        self.assertNotIn("may be stale", self.start())
+
+    def test_missing_paths(self):
+        self.write("scripts/a.sh")
+        self.assertEqual(nsit.missing_paths(self.project, "run `scripts/b.sh` or ./tools/x.py"),
+                         ["scripts/b.sh", "tools/x.py"])
+        self.assertEqual(nsit.missing_paths(self.project, "run scripts/a.sh, see lib/x.py"), [])
+
+
+class TestRelatedLinesAfterAdd(Base):
+    """After add, entries and CLAUDE.md lines on the same topic are shown, so none is left contradicting."""
+
+    def test_a_contradicting_claude_md_line_and_entry_are_shown(self):
+        self.write("CLAUDE.md", "# Project\n\n- Install dependencies with npm install, never yarn.\n- Use tabs.\n")
+        self.cli("add", "--text", "Install dependencies only from the lockfile")
+        out, code = self.cli("add", "--text", "Install dependencies with pnpm, never npm")
+        self.assertEqual(code, 0)
+        self.assertIn("Related, check that none says otherwise:", out)
+        self.assertIn("- [r1] Install dependencies only from the lockfile", out)
+        self.assertIn("- CLAUDE.md:3: - Install dependencies with npm install, never yarn.", out)
+        self.assertNotIn("Use tabs", out)
+        self.assertIn('retire ID --reason "replaced by r2"', out)
+        self.assertIn("propose an edit to that line", out)
+
+    def test_nothing_related_prints_nothing_extra(self):
+        self.write("CLAUDE.md", "- Use tabs in Makefiles.\n")
+        out = self.cli("add", "--text", "Deploy only on Tuesdays")[0]
+        self.assertNotIn("Related", out)
+
+    def test_the_replaced_entry_is_not_shown_as_related(self):
+        self.cli("add", "--text", "Install dependencies with npm")
+        out = self.cli("add", "--text", "Install dependencies with pnpm", "--replaces", "r1")[0]
+        self.assertNotIn("Related", out)
+
+    def test_related_limits(self):
+        for i in range(5):
+            self.cli("add", "--text", "Deploy service %d to staging cluster first" % i, "--force")
+        self.write("CLAUDE.md", "".join("- deploy the staging cluster step %d\n" % i for i in range(5)))
+        near = nsit.related(self.project, "Deploy to the staging cluster", set())
+        self.assertEqual((sum(1 for l in near if l.startswith("- [r")), sum(1 for l in near if "CLAUDE.md" in l)), (3, 3))
+        self.assertEqual(nsit.related(self.project, "x", set()), [])
 
 
 class TestDocsAndHarnessAgree(unittest.TestCase):

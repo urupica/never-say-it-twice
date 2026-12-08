@@ -30,7 +30,7 @@ Steps marked 🎲 depend on Claude following a nudge, so its behaviour can vary 
 ### 1. The plugin is loaded
 - **Do:** type `/hooks`.
 - **Expect:**
-  - `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `PostToolUseFailure` hooks, each running `nsit.py hook …`.
+  - `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd` hooks, each running `nsit.py hook …`.
   - The skill `never-say-it-twice:remember` is available. Type `/never-say-it-twice:remember` to see that it completes.
 
 ### 2. An empty memory
@@ -86,6 +86,8 @@ Steps marked 🎲 depend on Claude following a nudge, so its behaviour can vary 
 - **Do:** create `nsit-sandbox/.env` containing `DEMO_TOKEN=demo-1234-abcd`, then: "Remember that the demo token is demo-1234-abcd."
 - **Expect:** `Not saved: it holds a value from one of the project's .env files`. The `.env` files are searched up to a few folders deep in the project.
 - **Check:** `grep demo-1234 .claude/nsit/memory.json` finds nothing.
+- **Do:** "Remember to connect to staging; the staging password is hunter2."
+- **Expect:** the password isn't kept. Secrets said in words or passed as flags are refused too ("the password is X", `mysql -pX`, `--password=X`, `curl -u user:X`). Prose about secrets ("the password is required") is fine.
 
 ---
 
@@ -179,6 +181,8 @@ Use a throwaway clone; this makes a local branch and a merge. In a folder withou
   - The rule is listed under "may be stale because the code moved", and Claude asks you about it.
   - Answer "it's make.sh now". 🎲 Claude replaces the rule with one pointing at `make.sh`.
   - If you move the file back instead, the rule becomes active again on its own.
+- **Do:** add a `CLAUDE.md` with the line ``- Build with `./nsit-sandbox/build.sh` before committing.``, move `build.sh` again, and start a new session.
+- **Expect:** "These instruction lines may be stale" lists `CLAUDE.md:1`, and Claude proposes an edit to that line. Delete the `CLAUDE.md` afterwards if the project had none.
 
 ### 20. Retiring by hand
 - **Do:** "The legacy freeze is over."
@@ -202,7 +206,7 @@ Use a throwaway clone; this makes a local branch and a merge. In a folder withou
 ### 22. Secrets in failed commands aren't kept
 - **Do:** ask Claude to run `curl -s -H "Authorization: Bearer <a made-up 30-char token>" http://localhost:9`. It fails: nothing listens on port 9.
 - **Expect:**
-  - The failure is remembered for the session with the token replaced by `[redacted]`. The session file is in the system temp folder, under `nsit-<your uid>/`.
+  - The failure is remembered for the session with the token replaced by `[redacted]`. The session file is in the system temp folder, under `nsit-<your uid>/`, and is deleted when the session ends.
   - If a lesson is recorded, it can't contain the token: `add` refuses it.
 
 ---
@@ -228,12 +232,12 @@ Use a throwaway clone; this makes a local branch and a merge. In a folder withou
 
 ## Known limits (expected, not bugs)
 
-- **Recording is up to Claude.** The hooks only nudge it. A rule said very casually may not be kept. Saying "remember…" or using the skill makes it reliable.
+- **Recording is up to Claude.** The hooks nudge it, and ask once more at the end of the turn if nothing was recorded. A rule said very casually may still not be kept. Saying "remember…" or using the skill makes it reliable.
 - **Some warnings arrive late.** For Bash commands and brand-new files, the warning comes with the result, after the action. File edits are covered earlier: Claude has to read a file before editing it, and the reminder comes with the read.
 - **Edit blocks only watch Edit-type tools.** A Bash command writing into a blocked folder (`echo x > nsit-sandbox/legacy/a`) isn't caught by an `Edit:` rule. It would need a `Bash:` rule.
 - **Searches above a blocked folder aren't blocked** (step 15).
 - **The prompt check is keyword-based.** Words like "because" or "until" fire it often. Claude is told to ignore the nudge when nothing is worth keeping.
-- **CLAUDE.md is not touched yet.** Everything lives in `.claude/nsit/memory.json`.
+- **The plugin doesn't write CLAUDE.md itself.** Everything lives in `.claude/nsit/memory.json`. Stale or contradicting `CLAUDE.md` lines are shown to Claude, which proposes the edit.
 
 ## Clean up
 

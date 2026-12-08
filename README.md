@@ -2,7 +2,7 @@
 
 A Claude Code plugin that gives Claude a project memory. It keeps what you agree while you work: decisions, rules and lessons, each with who said it, when and why. It brings each one back in later sessions, at the moment and in the folder it belongs to. It ends rules when their condition is met, notices rules gone stale because the code moved, and blocks an action once its rule keeps being broken.
 
-It is made of hooks, a skill and one Python script, using the standard library only. It makes no network calls and no model calls of its own.
+It is made of hooks, a skill and one Python script, using the standard library only. It makes no network calls and no model calls of its own (see [Why no model calls](#why-no-model-calls)).
 
 ## Install
 
@@ -30,23 +30,28 @@ To try it from a clone of this repo without installing it, run `./try-plugin ~/s
 
 | Job | How |
 |---|---|
-| **Remember what was agreed, and why** | When a message sounds like a decision ("always…", "never…", "we decided…", "leave X alone until…"), a hook nudges Claude to record it with the `remember` skill. The entry keeps the text, the reason, who (the git user) and when (today). At the start of every session, global rules and lessons are put in Claude's context. |
-| **Know when a rule stops applying** | A rule can end on a condition: `date:2026-12-24`, `merged:<branch>`, `exists:<path>`, `gone:<path>`, or free text. Each session start checks the conditions, ends the entries whose condition is met, and tells Claude once. Paths named in a rule are remembered, and when they disappear the rule is marked **stale**, so Claude asks you what to do with it. If the path comes back, the rule is active again. |
+| **Remember what was agreed, and why** | When a message sounds like a decision or a correction ("always…", "never…", "we decided…", "leave X alone until…", "I told you…", "that's wrong"), a hook nudges Claude to record it with the `remember` skill. If the turn ends with nothing recorded, a `Stop` hook asks Claude once more, at most once per message. The entry keeps the text, the reason, who (the git user) and when (today). At the start of every session, global rules and lessons are put in Claude's context. |
+| **Know when a rule stops applying** | A rule can end on a condition: `date:2026-12-24`, `merged:<branch>`, `exists:<path>`, `gone:<path>`, or free text. Each session start checks the conditions, ends the entries whose condition is met, and tells Claude once. Paths named in a rule are remembered, and when they disappear the rule is marked **stale**, so Claude asks you what to do with it. If the path comes back, the rule is active again. The same goes for the project's own `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`: a line naming a project file that no longer exists is reported at session start, and Claude proposes an edit to it. |
 | **Apply a rule only where it belongs** | A rule with `--scope "src/legacy/**"` is not in the session-start context. It is shown the first time Claude reads, edits, searches or runs a command touching those paths, once per session, and again after `/clear` or `/compact`. |
 | **Learn from what went wrong** | When a Bash command fails, the failure is remembered for the session, with secrets redacted. When a similar command then works, Claude is told "earlier X failed, now Y worked" and asked to record a **lesson**. Lessons are shown at every session start. |
-| **Keep the instructions clean** | `add` refuses an entry that repeats or rephrases an existing one, and points to `--replaces rN`. Replacing marks the old entry `replaced` and links both, so there is never a second, contradicting line. Ended, replaced and retired entries leave the context. |
+| **Keep the instructions clean** | `add` refuses an entry that repeats or rephrases an existing one, and points to `--replaces rN`. Replacing marks the old entry `replaced` and links both, so there is never a second, contradicting line. After every `add`, related entries and `CLAUDE.md` lines are shown, so Claude retires a contradicting entry or proposes an edit to the contradicting line. Ended, replaced and retired entries leave the context. |
 | **Stop a rule being broken again** | A rule can name an action: `--block "Edit:src/legacy/**"`, `"Bash:git push --force"` or `"Read:secrets/**"`. Breaking it is warned about and counted. Once a rule has been broken twice, a `PreToolUse` hook **denies** the action from the 3rd attempt on and says why. `--strict` blocks from the first try. |
 
-**Never keep a secret.** Every field of an entry is checked before it is saved. That covers known key shapes (provider API keys, GitHub tokens, private keys, passwords in URLs, bearer tokens), `KEY=value` assignments, long random-looking strings, and any value found in the project's `.env` files. If one matches, the entry is refused and Claude is told to name the variable instead. Failed commands kept for lessons are redacted the same way before they are stored.
+**Never keep a secret.** Every field of an entry is checked before it is saved. That covers:
+- known key shapes: provider API keys, GitHub tokens, private keys, passwords in URLs, bearer and basic auth
+- `KEY=value` assignments
+- secrets in words or flags: "the password is hunter2", `mysql -pX`, `--password=X`, `sshpass -p X`, `curl -u user:X`
+- long random-looking strings, including those inside URL paths
+- any value found in the project's `.env` files If one matches, the entry is refused and Claude is told to name the variable instead. Failed commands kept for lessons are redacted the same way before they are stored.
 
 ## What it writes, and where
 
 | What | Where | When |
 |---|---|---|
 | The project memory | `<project>/.claude/nsit/memory.json` | When an entry is added, replaced or retired; when a session start ends an entry or marks it stale; when a block rule's counters change. Written atomically. |
-| Per-session scratch | `$TMPDIR/nsit-<uid>/<session id>.json` (e.g. `/tmp/nsit-1000/…`) | During a session: which scoped rules were already shown, warned actions waiting to be counted, and the last 10 failed commands (redacted). Never read by a later session. |
+| Per-session scratch | `$TMPDIR/nsit-<uid>/<session id>.json` (e.g. `/tmp/nsit-1000/…`) | During a session: which scoped rules were already shown, warned actions waiting to be counted, whether the last message asked for a recording, and the last 10 failed commands (redacted). Deleted when the session ends (`SessionEnd`); files left by crashed sessions are removed after 2 days. |
 
-Nothing else. It doesn't edit `CLAUDE.md` or your settings, and it sends nothing anywhere. `memory.json` is plain JSON that is safe to commit, so your team shares the memory, and it is meant to be edited by hand if you like. A hand-set `"enforce": "block"` or `"status": "retired"` is respected. If the file is broken, the hooks stay silent and the session works normally.
+Nothing else. The plugin never writes `CLAUDE.md` or your settings itself: when a `CLAUDE.md` line is stale or contradicts a new rule, Claude proposes the edit and you accept it or not. It sends nothing anywhere. `memory.json` is plain JSON that is safe to commit, so your team shares the memory, and it is meant to be edited by hand if you like. A hand-set `"enforce": "block"` or `"status": "retired"` is respected. If the file is broken, the hooks stay silent and the session works normally.
 
 An entry looks like this:
 
@@ -119,34 +124,52 @@ $NSIT path                    # where the memory file is
 | Hook | Matcher | What it does |
 |---|---|---|
 | `SessionStart` | (all: startup, resume, clear, compact) | Checks end conditions and stale paths, saves changes, and gives Claude the global rules, the lessons, what ended or went stale, and how to record. |
-| `UserPromptSubmit` | (none: every prompt) | If the prompt sounds like a decision, reminds Claude to record it, with who and when filled in. |
+| `UserPromptSubmit` | (none: every prompt) | If the prompt sounds like a decision or a correction, reminds Claude to record it, with who and when filled in. |
 | `PreToolUse` | `Bash\|Read\|Grep\|Glob\|Edit\|Write\|MultiEdit\|NotebookEdit` | Shows scoped rules for the paths involved, once per session. For block rules: warns, or denies once a rule was broken twice or is `--strict`. |
 | `PostToolUse` | same | Counts a breach that went ahead after a warning. Notices "a failed command now works" and asks for a lesson. |
 | `PostToolUseFailure` | `Bash` | Keeps the failed command and error for the session, redacted, and asks Claude to record a lesson once it finds what works. |
+| `Stop` | (none) | If the last message was nudged and nothing was recorded, asks Claude once to record it or just finish. Never twice in a row (`stop_hook_active`). |
+| `SessionEnd` | (none) | Deletes the session's scratch file. |
 
 All of it is `solution/scripts/nsit.py`: `nsit.py hook <event>` for the hooks, and `add`, `list`, `retire` and `path` for the CLI. A hook never fails the session: errors go to stderr and it exits 0. The `remember` skill (`solution/skills/remember/SKILL.md`) tells Claude when and how to record, to keep entries short, to replace rather than contradict, and never to store a secret.
 
 ## Tests
 
-- **Unit tests:** `python3 -m unittest discover -s solution/tests`, 165 tests. Each runs in its own temporary folder, with git and every subprocess mocked, so nothing touches your files or your config.
+- **Unit tests:** `python3 -m unittest discover -s solution/tests`, 196 tests. Each runs in its own temporary folder, with git and every subprocess mocked, so nothing touches your files or your config.
 - **End to end:** `python3 tests/e2e/run_e2e.py` builds a sample repo in `/tmp` and plays through the 25 steps of [`docs/try-it.md`](docs/try-it.md). It drives real headless Claude Code sessions that load only this plugin, then prints PASS / FAIL / SOFT per step and cleans up. A full run is about 60 short sessions on your own Claude usage; `--only 7,13` runs a few. See [`tests/e2e/README.md`](tests/e2e/README.md).
 - **By hand:** [`docs/try-it.md`](docs/try-it.md) is a guided tour of 25 things to try on any folder, from simple to complex, with what to expect.
 
 ## Known limits
 
-- **Recording is up to Claude.** The hooks only nudge. A rule said very casually may not be kept; "remember …" makes it reliable.
+- **Recording is up to Claude.** The hooks nudge, and ask once more at the end of the turn, but Claude decides. A rule said very casually may not be kept; "remember …" makes it reliable.
 - **Some warnings arrive late.** For a Bash command or a brand-new file, the reminder comes with the result, after the action. Edits to existing files are covered earlier, because Claude reads a file before editing it.
-- **`Edit:` rules watch edit tools only.** A shell redirect into a blocked folder needs a `Bash:` rule.
-- **The decision check on prompts is keyword-based**, so it fires on harmless messages too. Claude is told to ignore it when nothing is worth keeping.
+- **`Edit:` and `Read:` rules watch the file tools only.** `cat secrets/x` or a shell redirect into a blocked folder needs a `Bash:` rule.
+- **Blocks match paths and commands, not content.** "Never import moment" can be a reminder, not a block.
+- **Subagents** get scoped reminders and blocks, but not the session-start rules, and a subagent can use up a once-per-session reminder.
+- **A very long memory is cut.** Claude Code caps hook context at 10,000 characters. Keep entries short and retire old ones.
+- **Two sessions at once** can lose a counter update. Writes are atomic, so the file never breaks. `memory.json` merged across branches can hold two entries with the same id.
+- **Squash-merged branches** don't count as merged: their rule shows as stale once the branch is deleted, and Claude asks.
+- **The decision check on prompts is keyword-based and English-only**, so it fires on some harmless messages and misses others. Claude is told to ignore it when nothing is worth keeping.
+- **Stale `CLAUDE.md` lines are found only for clear project paths**: `./x`, or a path whose top folder exists. A folder that vanished entirely isn't noticed.
 - **The duplicate check is text-based.** Two short rules differing in one or two words can look like repeats. Claude is then told to use `--force` if they really differ.
-- **Nothing is written to `CLAUDE.md`.** The memory lives in `.claude/nsit/memory.json` and reaches Claude through the hooks.
+- **The plugin doesn't write `CLAUDE.md` itself.** The memory lives in `.claude/nsit/memory.json` and reaches Claude through the hooks. `CLAUDE.md` changes are proposed by Claude.
+
+## Why no model calls
+
+The plugin already has a model: the session's own Claude. The hooks hand it the right facts at the right moment, and it does the judging: is this a decision, does it contradict a rule or a `CLAUDE.md` line, what is the lesson. That costs only the short text the hooks add, with no extra wait.
+
+Claude Code can run model-backed hooks (`type: "prompt"` and `type: "agent"`) without an API key. They don't fit here:
+- `hooks.json` is static, so such a hook would make a model call on every edit or every turn, for every user, even in projects with nothing stored.
+- A prompt hook only sees the hook input, not the conversation, so it couldn't tell whether a decision went unrecorded. The `Stop` command hook can, for free.
+
+Where one would pay off is an **opt-in semantic check**, for rules no path, command or pattern can express ("don't add dependencies"). It would run only in projects that have such rules. That is a possible extension, not built.
 
 ## Repo layout
 
 ```
 solution/                    the plugin
   .claude-plugin/plugin.json   manifest
-  hooks/hooks.json             the five hooks
+  hooks/hooks.json             the seven hooks
   scripts/nsit.py              hook handler and CLI
   skills/remember/SKILL.md     when and how Claude records
   tests/test_nsit.py           unit tests

@@ -23,6 +23,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 BLOCK_AFTER = 2        # a rule broken this many times is blocked from then on
 SIMILAR = 0.8          # text similarity above which a new entry counts as a duplicate
@@ -131,6 +132,16 @@ SECRET_RES = [re.compile(p) for p in (
     r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
     r"[Bb]earer [A-Za-z0-9._~+/-]{20,}",
     r"\b[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*['\"]?[^\s'\"$<{]{8,}",
+    # Said in words: "the staging password is hunter2", "db password: Sup3rS3cret!". A value made only of
+    # lower-case letters ("is required", "is rotated weekly") is prose, not a password; one with a
+    # digit, a symbol or an inner capital is taken for a secret.
+    r"(?i:\b(?:password|passwd|pwd|passphrase|secret|token|api[ _-]?key|access[ _-]?key|credentials?)\b"
+    r"\s*(?:is|was|=|:=|:)\s*)['\"]?(?![<$*])(?=[^\s'\"]*(?:\d|[!@#%^&*+=?~]|[^\s'\"][A-Z]))[^\s'\"]{4,}",
+    r"\b(?:mysql\w*|mariadb\w*)\b[^|;&\n]*?\s-p[^\s-]\S*",        # mysql -u root -pSECRET
+    r"--pass(?:word)?[= ](?![-<$*])\S{3,}",                          # --password=SECRET, --pass SECRET
+    r"\bsshpass\s+-p\s*\S+",                                        # sshpass -p SECRET
+    r"(?:(?<=\s)-u|--user)[= ]?\s*['\"]?[^\s:'\"@]+:[^\s'\"@]{3,}",     # curl -u user:SECRET
+    r"\bBasic [A-Za-z0-9+/=]{12,}",                                   # Authorization: Basic base64
 )]
 TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 WORD_RE = re.compile(r"[A-Z]?[a-z]{3,}")
@@ -208,15 +219,15 @@ def find_secret(text, project):
     """Describe why text looks like it holds a secret, or None. Never returns the value."""
     if not text:
         return None
+    for v in env_values(project):       # first: the most useful answer ("name the variable instead")
+        if v in text:
+            return "it holds a value from one of the project's .env files"
     for r in SECRET_RES:
         if r.search(text):
             return "it matches a key/token pattern"
     for tok in TOKEN_RE.findall(text):
         if random_parts(tok):
             return "it holds a long random-looking string"
-    for v in env_values(project):
-        if v in text:
-            return "it holds a value from one of the project's .env files"
     return None
 
 
@@ -301,6 +312,29 @@ def load_state(session_id):
 def save_state(session_id, st):
     with open(state_path(session_id), "w") as f:
         json.dump(st, f)
+
+
+STATE_MAX_AGE = 2 * 24 * 3600   # scratch files of sessions that crashed before SessionEnd
+
+
+def drop_state(session_id):
+    try:
+        os.remove(state_path(session_id))
+    except OSError:
+        pass
+
+
+def prune_states(keep):
+    """Remove other sessions' scratch files that are older than STATE_MAX_AGE."""
+    folder = os.path.dirname(state_path(keep))
+    cutoff = time.time() - STATE_MAX_AGE
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if name.endswith(".json") and path != state_path(keep) and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- formatting
@@ -394,6 +428,58 @@ def existing_refs(project, text, scope):
     return refs
 
 
+INSTRUCTION_FILES = ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md")
+NOT_A_PATH = re.compile(r"[<>*?{}$~|:=\"'\[\]()]|^-|^\.+$")
+GENERATED = (".git", ".claude", "node_modules")   # top folders whose contents come and go
+
+
+def instruction_lines(project):
+    """(file, line number, text) for every non-empty line of the project's own instruction files."""
+    out = []
+    for rel in INSTRUCTION_FILES:
+        try:
+            with open(os.path.join(project, rel), errors="ignore") as f:
+                for n, line in enumerate(f, 1):
+                    if line.strip():
+                        out.append((rel.replace(os.sep, "/"), n, line.strip()))
+        except OSError:
+            pass
+    return out
+
+
+def missing_paths(project, text):
+    """Project paths a line names that don't exist.
+
+    Only clear project paths count, so that example text and command words are never called stale: one
+    starting with "./", or one with a "/" whose top folder exists in the project (`scripts/build.sh`
+    while scripts/ exists). A wrong "stale" warning would make Claude propose a needless edit.
+    """
+    missing = []
+    for m in PATH_CANDIDATE.finditer(text):
+        cand = (m.group(1) or m.group(2) or "").rstrip("/.,;:)")
+        if not cand or "/" not in cand or NOT_A_PATH.search(cand) or os.path.isabs(cand):
+            continue
+        rel = to_rel(project, cand)
+        if not rel or rel == "." or rel.startswith("..") or os.path.exists(os.path.join(project, rel)):
+            continue
+        top = rel.replace(os.sep, "/").split("/")[0]
+        if top in GENERATED or not (cand.startswith("./") or ("/" in rel and os.path.isdir(os.path.join(project, top)))):
+            continue
+        if rel not in missing:
+            missing.append(rel)
+    return missing
+
+
+def stale_instructions(project, limit=5):
+    found = []
+    for rel, n, text in instruction_lines(project):
+        gone = missing_paths(project, text)
+        if gone:
+            found.append("- %s:%d names %s, which no longer exists: \"%s\"" % (
+                rel, n, ", ".join("`%s`" % g for g in gone), text[:160]))
+    return found[:limit]
+
+
 def stale_reason(project, e):
     missing = [r for r in e.get("refs", []) if not os.path.exists(os.path.join(project, r))]
     if missing:
@@ -420,6 +506,7 @@ def emit(event, context=None, deny=None):
 # --------------------------------------------------------------------------- hooks
 
 def hook_session_start(data, project):
+    prune_states(data.get("session_id"))
     if data.get("source") in ("clear", "compact"):
         st = load_state(data.get("session_id"))
         st["shown"] = []
@@ -464,6 +551,10 @@ def hook_session_start(data, project):
         lines += ["", "These entries may be stale because the code moved. Ask the user, then update one "
                       "(add --replaces ID) or retire it:"]
         lines += ["- [%s] %s — %s" % (e["id"], e["text"], e["stale_reason"]) for e in stale]
+    old_lines = stale_instructions(project)
+    if old_lines:
+        lines += ["", "These instruction lines may be stale: they name files that no longer exist. Tell the user, "
+                      "and propose an edit to each line (point it at the new place, or drop it):"] + old_lines
     lines += ["", "Keeping the memory: when the user states a rule, decision or preference worth keeping "
                   "beyond this session, or a failure teaches you how the project works, record it with the "
                   "`remember` skill. The command is: %s add --kind rule|decision|lesson --text \"...\" --why \"...\" "
@@ -474,12 +565,21 @@ def hook_session_start(data, project):
 DECISION_RE = re.compile(
     r"\b(always|never|don'?t|do not|from now on|going forward|until|we (decided|agreed)|"
     r"let'?s (use|keep|stick|go with)|make sure|remember|prefer|instead of|because|"
-    r"leave \S+( \S+){0,4} alone|stop (using|doing)|no more)\b", re.I)
+    r"leave \S+( \S+){0,4} alone|stop (using|doing)|no more|"
+    # corrections: what the user had to say twice is what most needs remembering
+    r"(i|we) (already )?(told|asked) you|you (forgot|ignored|missed)|that'?s (wrong|not (right|how|what))|"
+    r"(that|it|this) ?'?(s|is) wrong|actually|instead|stop \w+ing|not like that)\b|^\s*no[,.!]", re.I)
 
 
 def hook_prompt(data, project):
     prompt = data.get("prompt") or ""
-    if prompt.lstrip().startswith("/") or not DECISION_RE.search(prompt):
+    decision = not prompt.lstrip().startswith("/") and bool(DECISION_RE.search(prompt))
+    sid = data.get("session_id")
+    st = load_state(sid)
+    if st.get("decision_turn") or decision:          # the flag only ever covers the latest prompt
+        st["decision_turn"] = decision
+        save_state(sid, st)
+    if not decision:
         return
     emit("UserPromptSubmit",
          "never-say-it-twice: if this message states a rule, decision or preference that should outlast "
@@ -611,6 +711,8 @@ def hook_post_tool(data, project):
                              % (eid, e["violations"]))
         save(project, mem)
     cmd = (data.get("tool_input") or {}).get("command", "") if data.get("tool_name") == "Bash" else ""
+    if recorded(cmd):
+        st["decision_turn"] = False
     if cmd and "nsit.py" not in cmd:
         for f in list(st["failures"]):
             if similar_cmd(f["cmd"], redact(cmd, project)[:200]):
@@ -628,9 +730,14 @@ def hook_post_failure(data, project):
     if data.get("tool_name") != "Bash" or data.get("is_interrupt"):
         return
     cmd = (data.get("tool_input") or {}).get("command", "")
+    sid = data.get("session_id")
+    if recorded(cmd):                 # a refused add ("it repeats rN") still settles the question
+        st = load_state(sid)
+        if st.get("decision_turn"):
+            st["decision_turn"] = False
+            save_state(sid, st)
     if not cmd or "nsit.py" in cmd:
         return
-    sid = data.get("session_id")
     st = load_state(sid)
     err = " ".join((data.get("error") or "").split())[:240]
     st["failures"] = (st["failures"] + [{"cmd": redact(cmd, project)[:200], "err": redact(err, project)}])[-10:]
@@ -641,12 +748,47 @@ def hook_post_failure(data, project):
          "--text \"...\" --why \"...\". Skip it for one-off typos or flaky runs." % CLI)
 
 
+def recorded(cmd):
+    """Did this Bash command record, replace or retire an entry?"""
+    return "nsit.py" in (cmd or "") and re.search(r"\b(add|retire)\b", cmd) is not None
+
+
+STOP_NOTE = ("never-say-it-twice: the user's last message looked like a rule, decision or correction, and nothing "
+             "was recorded. If it states something worth keeping beyond this session, record it now with the "
+             "`remember` skill and tell the user in one line. If it doesn't, just finish.")
+
+
+# Claude's last message already speaks about keeping it ("I won't save that key to project memory",
+# "Noted for next time"): it made its choice, and asking again would only add a redundant message.
+ADDRESSED_RE = re.compile(r"\b(memory|remember\w*|record\w*|noted|sav(e|ed|ing)|kept|keep it)\b", re.I)
+
+
+def hook_stop(data, project):
+    """Ask Claude once, at the end of a turn, to record a decision it was nudged about but didn't keep."""
+    sid = data.get("session_id")
+    st = load_state(sid)
+    if not st.get("decision_turn"):
+        return
+    st["decision_turn"] = False
+    save_state(sid, st)
+    if data.get("stop_hook_active") or ADDRESSED_RE.search(data.get("last_assistant_message") or ""):
+        return
+    print(json.dumps({"decision": "block", "reason": STOP_NOTE}))
+
+
+def hook_session_end(data, project):
+    """Nothing of a session outlives it except memory.json."""
+    drop_state(data.get("session_id"))
+
+
 HOOKS = {
     "session-start": hook_session_start,
     "prompt": hook_prompt,
     "pre-tool": hook_pre_tool,
     "post-tool": hook_post_tool,
     "post-failure": hook_post_failure,
+    "stop": hook_stop,
+    "session-end": hook_session_end,
 }
 
 
@@ -714,6 +856,25 @@ def same_topic(a, b):
     return all(w in rest for w in small)          # small is an in-order subsequence of big
 
 
+def content_words(text):
+    return {w for w in TEXT_WORD_RE.findall((text or "").lower()) if w not in STOPWORDS and len(w) > 2}
+
+
+def related(project, text, skip_ids, limit=3):
+    """Active entries and instruction-file lines that share 2+ content words with text: they may say otherwise."""
+    words = content_words(text)
+    if len(words) < 2:
+        return []
+    out = []
+    for e in active(load(project)):
+        if e["id"] not in skip_ids and len(words & content_words(e["text"])) >= 2:
+            out.append("- " + fmt(e))
+    out = out[:limit]
+    lines = [("- %s:%d: %s" % (rel, n, t[:160])) for rel, n, t in instruction_lines(project)
+             if len(words & content_words(t)) >= 2]
+    return out + lines[:limit]
+
+
 def cmd_add(a, project):
     if not (a.text or "").strip():
         sys.exit("--text is empty.")
@@ -753,6 +914,11 @@ def cmd_add(a, project):
     save(project, mem)
     print("Saved %s to %s%s" % (fmt(e), MEM_REL.replace(os.sep, "/"),
                                 " (replaces %s)" % old["id"] if old else ""))
+    near = related(project, a.text, {eid} | ({old["id"]} if old else set()))
+    if near:
+        print("\nRelated, check that none says otherwise:\n%s\nIf an entry contradicts the new one, retire it: "
+              "%s retire ID --reason \"replaced by %s\". If an instruction-file line does, propose an edit to "
+              "that line, so the instructions never contradict each other." % ("\n".join(near), CLI, eid))
 
 
 def cmd_list(a, project):

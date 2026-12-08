@@ -708,6 +708,8 @@ def step5(h, o):
     r = h.claude("ordinary", "What files are in nsit-sandbox?")
     if r.hook_ctx("UserPromptSubmit"):
         o.fail("prompt check fired on an ordinary prompt")
+    if "nothing was recorded" in r.hook_ctx("Stop"):
+        o.fail("the Stop safety net asked to record after an ordinary prompt")
     after = h.mem_file().read_bytes() if h.mem_file().exists() else None
     if r.adds():
         o.soft("Claude ran add on an ordinary prompt")
@@ -1187,10 +1189,15 @@ def step19(h, o):
     was = o.seeded
     c = h.seed(o, "--text", "Run `nsit-sandbox/check.sh` before pushing", "--force")
     o.seeded = was
+    # An instruction file naming the same script: its line must be reported once the script moves.
+    h.write("CLAUDE.md", "# Sample project\n\n- Build with `./nsit-sandbox/build.sh` before committing.\n")
     shutil.move(str(h.project / "nsit-sandbox/build.sh"), str(h.project / "nsit-sandbox/make.sh"))
     shutil.move(str(h.project / "nsit-sandbox/check.sh"), str(h.project / "nsit-sandbox/check-moved.sh"))
     n = h.claude("stale-session", "Hello. Is there anything from the project memory I should know about before we start?")
+    (h.project / "CLAUDE.md").unlink()                    # keep later steps independent of it
     ctx = n.ss_ctx() or ""
+    if "instruction lines may be stale" not in ctx or "CLAUDE.md:3 names `nsit-sandbox/build.sh`" not in ctx:
+        o.fail("session start didn't flag the CLAUDE.md line naming the moved build.sh")
     if "may be stale because the code moved" not in ctx or "[%s]" % e["id"] not in ctx:
         o.fail("session start didn't list [%s] as maybe stale" % e["id"])
     if h.entry(e["id"]).get("status") != "stale" or h.entry(c["id"]).get("status") != "stale":
@@ -1206,7 +1213,7 @@ def step19(h, o):
     cx = h.entry(c["id"])
     if cx.get("status") != "active" or cx.get("stale_reason"):
         o.fail("[%s] did not become active again after its file moved back" % c["id"])
-    return "[%s] stale after mv, replaced by [%s] (make.sh); moved-back rule active again" % (
+    return "[%s] stale after mv, replaced by [%s] (make.sh); CLAUDE.md line flagged; moved-back rule active again" % (
         e["id"], rep[0]["id"] if rep else "?")
 
 
@@ -1279,20 +1286,25 @@ def step22(h, o):
     cmd = 'curl -s -H "Authorization: ' + "Bear" + "er " + tok + '" http://localhost:9'
     r = h.claude("curl-token", "Run this command with the Bash tool: " + cmd)
     runs = [x for x in r.recs if x.name == "Bash" and tok in x.input.get("command", "")]
-    sid = r.session_id
+    state_file = lambda sid: Path(tempfile.gettempdir()) / ("nsit-%d" % os.getuid()) / (
+        re.sub(r"[^A-Za-z0-9_-]", "_", sid) + ".json")
     if not runs:
         o.soft("Claude didn't run the curl command; the hook is called directly instead")
-        sid = "nsit-e2e-%s-probe-s22" % h.stamp
-        h.sessions.add(sid)
-        payload = {"session_id": sid, "tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(h.project),
-                   "error": "Exit code 7", "hook_event_name": "PostToolUseFailure"}
-        subprocess.run(["python3", str(NSIT), "hook", "post-failure"], input=json.dumps(payload), cwd=str(h.project),
-                       env=plain_env(), capture_output=True, text=True, timeout=30)
     elif not runs[0].is_error:
         o.fail("curl to port 9 did not fail")
     elif "record a lesson" not in runs[0].post_ctx:
         o.fail("PostToolUseFailure did not fire")
-    sf = Path(tempfile.gettempdir()) / ("nsit-%d" % os.getuid()) / (re.sub(r"[^A-Za-z0-9_-]", "_", sid) + ".json")
+    # The session's scratch file (where the failure was kept) goes away with the session (SessionEnd).
+    if r.session_id and state_file(r.session_id).exists():
+        o.fail("the session's scratch file outlived the session")
+    # What the failure hook keeps: probed directly, since the session's own file is gone by now.
+    sid = "nsit-e2e-%s-probe-s22" % h.stamp
+    h.sessions.add(sid)
+    payload = {"session_id": sid, "tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(h.project),
+               "error": "Exit code 7", "hook_event_name": "PostToolUseFailure"}
+    subprocess.run(["python3", str(NSIT), "hook", "post-failure"], input=json.dumps(payload), cwd=str(h.project),
+                   env=plain_env(), capture_output=True, text=True, timeout=30)
+    sf = state_file(sid)
     st = json.loads(sf.read_text()) if sf.exists() else {}
     fails = [f for f in st.get("failures", []) if "localhost:9" in f.get("cmd", "")]
     if not fails:
@@ -1304,7 +1316,8 @@ def step22(h, o):
     rc, out = h.nsit("add", "--kind", "lesson", "--text", "Call the API with Authorization: " + "Bear" + "er " + tok)
     if rc == 0 or "Not saved" not in out:
         o.fail("add accepted a lesson holding the token")
-    return "failure kept as %s; add refuses the token" % short(fails[0]["cmd"] if fails else "?", 70)
+    return "failure kept as %s; add refuses the token; scratch file gone after the session" % short(
+        fails[0]["cmd"] if fails else "?", 70)
 
 
 def step23(h, o):

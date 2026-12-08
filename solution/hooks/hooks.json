@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: brings back project rules at session start and when matching files or commands come up, nudges Claude to record decisions and lessons, and blocks rules that keep being broken.",
+  "description": "never-say-it-twice: brings back project rules at session start and when matching files or commands come up, nudges Claude to record decisions, corrections and lessons, flags stale CLAUDE.md lines, and blocks rules that keep being broken.",
   "hooks": {
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook session-start", "timeout": 15 } ] }
@@ -18,6 +18,12 @@
     "PostToolUseFailure": [
       { "matcher": "Bash",
         "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook post-failure", "timeout": 10 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook stop", "timeout": 10 } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook session-end", "timeout": 10 } ] }
     ]
   }
 }
