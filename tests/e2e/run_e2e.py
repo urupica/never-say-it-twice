@@ -253,6 +253,8 @@ class Run:
                             rec._post_done = True
                             if h["ctx"]:
                                 rec.post.append(h["ctx"])
+                            if rec.result is not None:      # its result came first: done now
+                                pending.remove(rec)
                             break
             elif t == "assistant":
                 for c in ev.get("message", {}).get("content", []) or []:
@@ -274,7 +276,12 @@ class Run:
                         if rec:
                             rec.result = content_text(c.get("content"))
                             rec.is_error = bool(c.get("is_error"))
-                            if rec in pending:
+                            # The post hook's output can reach the stream after the tool result, so a
+                            # call stays paired-to until its post hook arrives, if one is coming at all:
+                            # PostToolUse after a success, PostToolUseFailure after a Bash failure.
+                            # A denied call or another tool's failure gets no post hook from this plugin.
+                            post_coming = not rec.is_error or (rec.name == "Bash" and not rec.denied)
+                            if rec in pending and (getattr(rec, "_post_done", False) or not post_coming):
                                 pending.remove(rec)
                     elif c.get("type") == "text":
                         self.user_texts.append(c.get("text", ""))

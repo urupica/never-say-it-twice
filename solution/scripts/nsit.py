@@ -26,6 +26,9 @@ import tempfile
 
 BLOCK_AFTER = 2        # a rule broken this many times is blocked from then on
 SIMILAR = 0.8          # text similarity above which a new entry counts as a duplicate
+CONTAINED_MIN = 3      # a text with at least this many content words, all found in another entry, is a rephrase of it
+STOPWORDS = {"a", "an", "the", "in", "on", "of", "to", "for", "and", "or", "is", "are", "be", "we", "our",
+             "it", "its", "with", "at", "by", "this", "that", "always", "please", "should", "must"}
 MEM_REL = os.path.join(".claude", "nsit", "memory.json")
 SCRIPT = os.path.abspath(__file__)
 CLI = 'python3 "%s"' % SCRIPT
@@ -167,6 +170,23 @@ def env_values(project):
     return values
 
 
+PATH_WORD_RE = re.compile(r"[a-z]*[aeiouy][a-z]*")   # a plain folder name: tmp, home, project, src
+
+
+def random_parts(tok):
+    """The parts of a long token that look like a secret.
+
+    A path is judged one segment at a time, so a folder named after a timestamp or a hash doesn't
+    make the whole path look random. A token only counts as a path when it clearly is one: two plain
+    folder names, or one after a leading "/". A key that merely contains "/" (base64) is judged whole.
+    """
+    segments = tok.split("/")
+    words = sum(1 for seg in segments if len(seg) >= 3 and PATH_WORD_RE.fullmatch(seg))
+    if words >= 2 or (tok.startswith("/") and words >= 1):
+        return [seg for seg in segments if len(seg) >= 32 and looks_random(seg)]
+    return [tok] if looks_random(tok) else []
+
+
 def find_secret(text, project):
     """Describe why text looks like it holds a secret, or None. Never returns the value."""
     if not text:
@@ -175,7 +195,7 @@ def find_secret(text, project):
         if r.search(text):
             return "it matches a key/token pattern"
     for tok in TOKEN_RE.findall(text):
-        if looks_random(tok):
+        if random_parts(tok):
             return "it holds a long random-looking string"
     for v in env_values(project):
         if v in text:
@@ -188,7 +208,12 @@ def redact(text, project):
         return text
     for r in SECRET_RES:
         text = r.sub("[redacted]", text)
-    text = TOKEN_RE.sub(lambda m: "[redacted]" if looks_random(m.group(0)) else m.group(0), text)
+    def hide(m):
+        tok = m.group(0)
+        for part in random_parts(tok):
+            tok = tok.replace(part, "[redacted]")
+        return tok
+    text = TOKEN_RE.sub(hide, text)
     for v in env_values(project):
         text = text.replace(v, "[redacted]")
     return text
@@ -505,7 +530,9 @@ def hook_pre_tool(data, project):
             if e.get("enforce") == "block" or e.get("violations", 0) >= BLOCK_AFTER:
                 e["blocked"] = e.get("blocked", 0) + 1
                 mem_changed = True
-                denies.append(fmt(e))
+                n = e.get("violations", 0)
+                denies.append("%s — %s" % (fmt(e), "it was broken %d time(s) after warnings, so it is now enforced" % n
+                                           if n >= BLOCK_AFTER else "it is enforced from the first try"))
             else:
                 n = e.get("violations", 0)
                 notes.append("This action breaks a project rule: %s. It has now been broken %d time(s); "
@@ -521,9 +548,8 @@ def hook_pre_tool(data, project):
         save(project, mem)
     save_state(sid, st)
     if denies:
-        emit("PreToolUse", deny="Blocked by a project rule that kept being broken: %s. If the user says the "
-                                "rule no longer applies, retire it with: %s retire ID --reason \"...\""
-                                % ("; ".join(denies), CLI))
+        emit("PreToolUse", deny="Blocked by a project rule: %s. If the user says the rule no longer applies, "
+                                "retire it with: %s retire ID --reason \"...\"" % ("; ".join(denies), CLI))
     elif notes:
         emit("PreToolUse", "\n".join(notes))
 
@@ -573,7 +599,7 @@ def hook_post_tool(data, project):
                 st["failures"].remove(f)
                 notes.append("Earlier `%s` failed (%s) and now `%s` worked. If that is how this project really "
                              "works, record a lesson so the next session gets it right the first time: "
-                             "%s add --kind lesson --text \"...\" --why \"...\"" % (f["cmd"], f["err"], cmd[:200], CLI))
+                             "%s add --kind lesson --source failure --text \"...\" --why \"...\"" % (f["cmd"], f["err"], cmd[:200], CLI))
                 break
     save_state(sid, st)
     if notes:
@@ -593,7 +619,7 @@ def hook_post_failure(data, project):
     save_state(sid, st)
     emit("PostToolUseFailure",
          "never-say-it-twice: if this failure shows how the project really works (wrong command, missing flag "
-         "or setup step, wrong folder), record a lesson once you know what works: %s add --kind lesson "
+         "or setup step, wrong folder), record a lesson once you know what works: %s add --kind lesson --source failure "
          "--text \"...\" --why \"...\". Skip it for one-off typos or flaky runs." % CLI)
 
 
@@ -647,6 +673,24 @@ def parse_block(s):
     return {"tool": "Edit" if t in WRITE_TOOLS else t, "pattern": p}
 
 
+TEXT_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
+
+
+def same_topic(a, b):
+    """Is b a repeat or a rephrase of a? Then it should replace a, not stand beside it.
+
+    Either the texts are nearly the same, or every content word of the shorter one is in the longer
+    one ("Use single quotes in shell scripts" inside "Always use single quotes (not double quotes)
+    in shell scripts"). One differing word, like legacy/ versus vendor/, keeps two rules apart.
+    """
+    norm = lambda s: " ".join(s.lower().split())
+    if difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() >= SIMILAR:
+        return True
+    wa, wb = (set(TEXT_WORD_RE.findall(t.lower())) - STOPWORDS for t in (a, b))
+    small, big = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+    return len(small) >= CONTAINED_MIN and small <= big
+
+
 def cmd_add(a, project):
     if not (a.text or "").strip():
         sys.exit("--text is empty.")
@@ -661,11 +705,10 @@ def cmd_add(a, project):
     if a.replaces and not old:
         sys.exit("No entry %s." % a.replaces)
     if not old and not a.force:
-        norm = lambda s: " ".join(s.lower().split())
         for e in active(mem):
-            if difflib.SequenceMatcher(None, norm(e["text"]), norm(a.text)).ratio() >= SIMILAR:
-                sys.exit("Not saved: it repeats %s\nIf the new text updates it, rerun with --replaces %s. "
-                         "If it really is different, add --force." % (fmt(e), e["id"]))
+            if same_topic(e["text"], a.text):
+                sys.exit("Not saved: it repeats %s\nIf the new text updates or changes it, rerun with --replaces %s. "
+                         "If it really is a different rule, add --force." % (fmt(e), e["id"]))
     eid = "r%d" % mem["next_id"]
     mem["next_id"] += 1
     e = {"id": eid, "kind": a.kind, "text": a.text.strip(), "why": (a.why or "").strip(),
@@ -696,7 +739,10 @@ def cmd_list(a, project):
         print("Nothing remembered yet.")
     for e in entries:
         status = e.get("status", "active")
-        print(("- " + fmt(e)) + ("" if status == "active" else "  [%s]" % status))
+        mark = "" if status == "active" else "  [%s]" % status
+        if status == "replaced" and e.get("replaced_by"):
+            mark += " → [%s]" % e["replaced_by"]
+        print("- " + fmt(e) + mark)
 
 
 def cmd_retire(a, project):

@@ -479,6 +479,42 @@ class TestRedact(Base):
         self.assertIsNone(nsit.redact(None, self.project))
 
 
+class TestPathsAreNotSecrets(Base):
+    """A long path with a timestamp or a hash in it is a path, not a key (found by the e2e run)."""
+
+    PATHS = ("run /tmp/nsit-e2e-20261207T230917Z/project/hello.py",
+             "cache at /var/cache/app/3f2a9c4e1b7d8a6f/Data.bin",
+             "logs in build/output/2026-12-07T230917Z-run42/report.txt",
+             "/home/dev/work/shop/RELEASE_20261207T230917Z/notes.md")
+
+    def test_paths_with_timestamps_or_hashes_are_kept(self):
+        for text in self.PATHS:
+            with self.subTest(text=text):
+                self.assertIsNone(nsit.find_secret(text, self.project))
+                self.assertEqual(nsit.redact(text, self.project), text)
+
+    def test_a_key_with_slashes_in_it_is_still_a_secret(self):
+        # base64 keys contain "/": without clear folder names the token is judged whole
+        for tok in (RANDOM_TOKEN[:12] + "/" + RANDOM_TOKEN[12:],
+                    RANDOM_TOKEN[:8] + "/" + RANDOM_TOKEN[8:20] + "/" + RANDOM_TOKEN[20:],
+                    "abc/" + RANDOM_TOKEN):
+            with self.subTest(tok=tok[:12]):
+                self.assertEqual(nsit.find_secret("key " + tok, self.project), "it holds a long random-looking string")
+                self.assertNotIn(RANDOM_TOKEN[12:], nsit.redact("key " + tok, self.project))
+
+    def test_a_key_inside_a_path_is_found_and_only_it_is_redacted(self):
+        text = "/home/dev/%s/config" % RANDOM_TOKEN
+        self.assertEqual(nsit.find_secret(text, self.project), "it holds a long random-looking string")
+        self.assertEqual(nsit.redact(text, self.project), "/home/dev/[redacted]/config")
+
+    def test_random_parts(self):
+        self.assertEqual(nsit.random_parts(RANDOM_TOKEN), [RANDOM_TOKEN])
+        self.assertEqual(nsit.random_parts("/tmp/nsit-e2e-20261207T230917Z/project"), [])
+        self.assertEqual(nsit.random_parts("/home/" + RANDOM_TOKEN), [RANDOM_TOKEN])
+        self.assertEqual(nsit.random_parts("/srv/" + RANDOM_TOKEN), ["/srv/" + RANDOM_TOKEN])  # unsure: whole
+        self.assertEqual(nsit.random_parts("src/components/UserProfileCard"), [])
+
+
 # ================================================================================ store
 
 class TestStore(Base):
@@ -1107,6 +1143,36 @@ class TestPreTool(Base):
         self.assertIsNone(self.pre("Bash", {"command": 'python3 nsit.py add --force --text "x"'}))
 
 
+class TestDenyWording(Base):
+    """The deny reason says why: enforced from the start, or broken too often (found by the e2e run)."""
+
+    def edit(self):
+        return self.hook("pre-tool", {"tool_name": "Edit", "tool_use_id": "t1",
+                                      "tool_input": {"file_path": os.path.join(self.project, "x/a.py")}})
+
+    def test_strict_rule_never_broken_is_not_called_broken(self):
+        self.seed({"text": "Hands off x", "block": {"tool": "Edit", "pattern": "x/**"}, "enforce": "block",
+                   "violations": 0})
+        reason = self.edit()["permissionDecisionReason"]
+        self.assertTrue(reason.startswith("Blocked by a project rule: [r1] Hands off x"))
+        self.assertIn("enforced from the first try", reason)
+        self.assertNotIn("kept being broken", reason)
+        self.assertNotIn("broken", reason.split("retire")[0].replace("Blocked by", ""))
+
+    def test_escalated_rule_says_how_often_it_was_broken(self):
+        self.seed({"text": "Hands off x", "block": {"tool": "Edit", "pattern": "x/**"}, "enforce": "block",
+                   "violations": 3})
+        reason = self.edit()["permissionDecisionReason"]
+        self.assertIn("broken 3 time(s) after warnings, so it is now enforced", reason)
+        self.assertNotIn("first try", reason)
+
+    def test_warn_rule_reaching_the_limit_is_escalated_wording(self):
+        self.seed({"text": "Hands off x", "block": {"tool": "Edit", "pattern": "x/**"}, "enforce": "warn",
+                   "violations": nsit.BLOCK_AFTER})
+        self.assertIn("broken %d time(s) after warnings" % nsit.BLOCK_AFTER,
+                      self.edit()["permissionDecisionReason"])
+
+
 # ================================================================================ PostToolUse / failures
 
 class TestPostTool(Base):
@@ -1187,6 +1253,33 @@ class TestPostTool(Base):
     def test_the_plugins_own_command_is_not_a_fix(self):
         self.fail("python3 x.py add")
         self.assertEqual(self.post("Bash", {"command": "python3 nsit.py add --text x"}), "")
+
+
+class TestLessonNudgesSaySource(Base):
+    """Both lesson nudges give a command that records the lesson as learned from a failure."""
+
+    def hook_ctx(self, event, payload):
+        payload.setdefault("session_id", "s1")
+        return self.context(event, payload)
+
+    def test_failure_nudge(self):
+        ctx = self.hook_ctx("post-failure", {"tool_name": "Bash", "tool_input": {"command": "pytest tests"},
+                                         "error": "Exit code 4\nnot found: tests"})
+        self.assertIn("add --kind lesson --source failure --text", ctx)
+
+    def test_fixed_after_failure_nudge(self):
+        self.hook_ctx("post-failure", {"tool_name": "Bash", "tool_input": {"command": "pytest tests"},
+                                  "error": "Exit code 4\nnot found: tests"})
+        ctx = self.hook_ctx("post-tool", {"tool_name": "Bash", "tool_input": {"command": "pytest test/ -q"},
+                                     "tool_use_id": "t9"})
+        self.assertIn("Earlier `pytest tests` failed", ctx)
+        self.assertIn("add --kind lesson --source failure --text", ctx)
+
+    def test_the_suggested_command_works_as_given(self):
+        out, code = self.cli("add", "--kind", "lesson", "--source", "failure", "--text", "Tests live in test/",
+                             "--why", "pytest tests fails")
+        self.assertEqual(code, 0)
+        self.assertEqual((self.entry("r1")["kind"], self.entry("r1")["source"]), ("lesson", "failure"))
 
 
 # ================================================================================ CLI
@@ -1376,6 +1469,60 @@ class TestCliOther(Base):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(nsit.main(["hook", "session-start"]), 0)
         self.assertIn("Project memory", out.getvalue())
+
+
+class TestListShowsReplacement(Base):
+    """list --all says which entry took the place of a replaced one (found by the e2e run)."""
+
+    def test_replaced_entry_points_to_its_successor(self):
+        self.cli("add", "--text", "Always use single quotes in shell scripts")
+        self.cli("add", "--text", "Double quotes are fine in shell scripts", "--replaces", "r1")
+        out = self.cli("list", "--all")[0]
+        line = [l for l in out.splitlines() if l.startswith("- [r1]")][0]
+        self.assertTrue(line.endswith("[replaced] → [r2]"), line)
+        self.assertNotIn("→", [l for l in out.splitlines() if l.startswith("- [r2]")][0])
+
+    def test_other_statuses_and_old_entries_without_a_pointer(self):
+        self.seed({"text": "gone", "status": "retired"}, {"text": "old", "status": "replaced"})
+        out = self.cli("list", "--all")[0]
+        self.assertIn("[r1] gone (Ann, 2026-12-01)  [retired]\n", out)
+        self.assertIn("[r2] old (Ann, 2026-12-01)  [replaced]\n", out)     # hand-made entry: no pointer
+        self.assertNotIn("→", out)
+
+
+class TestRephraseIsADuplicate(Base):
+    """A rephrase is refused like a repeat, but rules that differ in one real word are not (found by the e2e run)."""
+
+    STORED = "Always use single quotes (not double quotes) in shell scripts."
+
+    def test_shorter_rephrase_is_refused(self):
+        self.cli("add", "--text", self.STORED)
+        out, code = self.cli("add", "--text", "Use single quotes in shell scripts.")
+        self.assertIn("Not saved: it repeats [r1]", str(code))
+        self.assertIn("--replaces r1", str(code))
+        self.assertEqual(len(self.memory()["entries"]), 1)
+
+    def test_longer_rephrase_is_refused(self):
+        self.cli("add", "--text", "Use single quotes in shell scripts.")
+        self.assertIn("repeats [r1]", str(self.cli("add", "--text", self.STORED)[1]))
+
+    def test_force_and_replaces_still_work(self):
+        self.cli("add", "--text", self.STORED)
+        self.assertEqual(self.cli("add", "--text", "Use single quotes in shell scripts.", "--force")[1], 0)
+        self.assertEqual(self.cli("add", "--text", "Single quotes in shell scripts, except heredocs",
+                                  "--replaces", "r1")[1], 0)
+
+    def test_same_topic(self):
+        same = nsit.same_topic
+        self.assertTrue(same(self.STORED, "use single quotes in shell scripts"))
+        self.assertTrue(same("Run pytest from the repo root", "Always run pytest from the repo root, never from tests/"))
+        # a real word differs, or too few content words to judge: separate rules
+        self.assertFalse(same("Never edit generated protobuf files by hand",
+                              "Regenerate protobuf files with make proto, never by hand"))
+        self.assertFalse(same("Run pytest with the slow marker in CI", "Run pytest from the repo root in CI"))
+        self.assertFalse(same("Run the tests", "Run the tests before every release"))
+        self.assertFalse(same("Double quotes are fine in shell scripts", self.STORED))
+        self.assertFalse(same("Use tabs in Makefiles", "Use spaces in Python files"))
 
 
 # ================================================================================ wiring
