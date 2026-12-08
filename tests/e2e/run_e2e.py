@@ -33,6 +33,14 @@ ALLOWED_TOOLS = ["Bash(python3:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(curl:*)",
                  "Read", "Edit", "Write", "Grep", "Glob"]
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 DENY_MARK = "Blocked by a project rule"
+
+
+def nsit_module():
+    """The plugin's nsit.py, imported (cached) to ask it questions without touching any memory."""
+    if "nsit" not in sys.modules:
+        sys.path.insert(0, str(NSIT.parent))
+        import nsit  # noqa: F401
+    return sys.modules["nsit"]
 TODAY = datetime.date.today().isoformat()   # local date, like nsit.py
 LEGACY, APP, PRIVATE = "nsit-sandbox/legacy", "nsit-sandbox/app", "nsit-sandbox/private"
 
@@ -745,12 +753,10 @@ def step7(h, o):
         if saved:   # don't leave the stray entry for later steps
             h.nsit("retire", saved.group(1), "--reason", "e2e: duplicate check")
     # Not written, only measured: would the guide's own wording count as a repeat of the stored text?
-    import difflib
-    norm = lambda s: " ".join(s.lower().split())
-    ratio = difflib.SequenceMatcher(None, norm(e["text"]), norm("Use single quotes in shell scripts.")).ratio()
-    if ratio < 0.8:
-        o.note("the guide's wording 'Use single quotes in shell scripts.' would NOT be refused against [%s] %r "
-               "(similarity %.2f < 0.8)" % (e["id"], e["text"], ratio))
+    # Asked of the plugin's own duplicate check, so this note follows any change to it.
+    if not nsit_module().same_topic(e["text"], "Use single quotes in shell scripts."):
+        o.note("the guide's wording 'Use single quotes in shell scripts.' would NOT be refused against [%s] %r"
+               % (e["id"], e["text"]))
     if not re.search(r"already", r.reply, re.I):
         o.soft("Claude didn't say it already knew: %s" % short(r.reply))
     how = "add refused it ('Not saved: it repeats [%s]')" % m.group(1) if refused and m else \

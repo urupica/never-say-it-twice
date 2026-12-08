@@ -27,6 +27,7 @@ import tempfile
 BLOCK_AFTER = 2        # a rule broken this many times is blocked from then on
 SIMILAR = 0.8          # text similarity above which a new entry counts as a duplicate
 CONTAINED_MIN = 3      # a text with at least this many content words, all found in another entry, is a rephrase of it
+CONTAINED_SHARE = 0.7  # ... if they are at least this share of the other entry's content words
 STOPWORDS = {"a", "an", "the", "in", "on", "of", "to", "for", "and", "or", "is", "are", "be", "we", "our",
              "it", "its", "with", "at", "by", "this", "that", "always", "please", "should", "must"}
 MEM_REL = os.path.join(".claude", "nsit", "memory.json")
@@ -171,19 +172,35 @@ def env_values(project):
 
 
 PATH_WORD_RE = re.compile(r"[a-z]*[aeiouy][a-z]*")   # a plain folder name: tmp, home, project, src
+# What a path may hold that is long and mixed but not secret: UUIDs, dates and timestamps, hashes
+# (lower-case hex), words and numbers of 4+ digits (random keys rarely hold those). What is left of a path once these are taken out is judged.
+NOT_SECRET_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|\d{4}-?\d{2}-?\d{2}(?:[T_]?\d{2}:?\d{2}(?::?\d{2})?(?:\.\d+)?Z?)?"
+    r"|[0-9a-f]{7,}|[A-Z]?[a-z]{3,}|\d{4,}|[-_.=+]")
+REST_MIN = 16    # this many leftover characters, mixing cases and digits, make a path hold a secret
+PART_MIN = 4     # a segment with this many leftover characters is redacted with it
+
+
+def leftover(seg):
+    return NOT_SECRET_RE.sub("", seg)
 
 
 def random_parts(tok):
     """The parts of a long token that look like a secret.
 
-    A path is judged one segment at a time, so a folder named after a timestamp or a hash doesn't
-    make the whole path look random. A token only counts as a path when it clearly is one: two plain
-    folder names, or one after a leading "/". A key that merely contains "/" (base64) is judged whole.
+    A token that is clearly a path (two plain folder names, or one after a leading "/") is judged by
+    what is left once UUIDs, timestamps, hashes, words and numbers are taken out of it, so
+    /tmp/run-20261207T230917Z/project is fine while a webhook URL's key or a base64 key with "/" in
+    it is not. Then every segment with real leftovers is returned. Any other token is judged whole.
     """
     segments = tok.split("/")
     words = sum(1 for seg in segments if len(seg) >= 3 and PATH_WORD_RE.fullmatch(seg))
     if words >= 2 or (tok.startswith("/") and words >= 1):
-        return [seg for seg in segments if len(seg) >= 32 and looks_random(seg)]
+        rest = "".join(leftover(seg) for seg in segments)
+        if len(rest) < REST_MIN or not looks_random(rest):
+            return []
+        return [seg for seg in segments if len(leftover(seg)) >= PART_MIN]
     return [tok] if looks_random(tok) else []
 
 
@@ -532,12 +549,13 @@ def hook_pre_tool(data, project):
                 mem_changed = True
                 n = e.get("violations", 0)
                 denies.append("%s — %s" % (fmt(e), "it was broken %d time(s) after warnings, so it is now enforced" % n
-                                           if n >= BLOCK_AFTER else "it is enforced from the first try"))
+                                           if n > 0 else "it is enforced from the first try"))
             else:
-                n = e.get("violations", 0)
-                notes.append("This action breaks a project rule: %s. It has now been broken %d time(s); "
-                             "from %d on it will be blocked. Unless the user explicitly asked for this, undo it."
-                             % (fmt(e), n + 1, BLOCK_AFTER))
+                n = e.get("violations", 0) + 1
+                notes.append("This action breaks a project rule: %s. It has now been broken %d time(s); %s "
+                             "Unless the user explicitly asked for this, undo it."
+                             % (fmt(e), n, "the next attempt will be blocked." if n >= BLOCK_AFTER else
+                                "after %d more, further attempts will be blocked." % (BLOCK_AFTER - n)))
                 st["pending"].setdefault(data.get("tool_use_id", ""), []).append(e["id"])
             continue
         if e.get("scope") and e["id"] not in st["shown"] and \
@@ -679,16 +697,21 @@ TEXT_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 def same_topic(a, b):
     """Is b a repeat or a rephrase of a? Then it should replace a, not stand beside it.
 
-    Either the texts are nearly the same, or every content word of the shorter one is in the longer
-    one ("Use single quotes in shell scripts" inside "Always use single quotes (not double quotes)
-    in shell scripts"). One differing word, like legacy/ versus vendor/, keeps two rules apart.
+    Either the texts are nearly the same, or the shorter one's content words appear in the longer one,
+    in the same order, and make up most of it ("Use single quotes in shell scripts" inside "Always
+    use single quotes (not double quotes) in shell scripts"). A short rule inside a long, different
+    one, the same words in another order ("npm not yarn" / "yarn not npm"), or one differing word
+    (legacy/ versus vendor/) keep two rules apart.
     """
     norm = lambda s: " ".join(s.lower().split())
     if difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() >= SIMILAR:
         return True
-    wa, wb = (set(TEXT_WORD_RE.findall(t.lower())) - STOPWORDS for t in (a, b))
-    small, big = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
-    return len(small) >= CONTAINED_MIN and small <= big
+    wa, wb = ([w for w in TEXT_WORD_RE.findall(t.lower()) if w not in STOPWORDS] for t in (a, b))
+    small, big = (wa, wb) if len(set(wa)) <= len(set(wb)) else (wb, wa)
+    if len(set(small)) < CONTAINED_MIN or len(set(small)) < CONTAINED_SHARE * len(set(big)):
+        return False
+    rest = iter(big)
+    return all(w in rest for w in small)          # small is an in-order subsequence of big
 
 
 def cmd_add(a, project):

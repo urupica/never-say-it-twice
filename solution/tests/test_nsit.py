@@ -507,6 +507,34 @@ class TestPathsAreNotSecrets(Base):
         self.assertEqual(nsit.find_secret(text, self.project), "it holds a long random-looking string")
         self.assertEqual(nsit.redact(text, self.project), "/home/dev/[redacted]/config")
 
+    def test_secrets_in_url_paths_are_found(self):
+        # Found by code review: a token with folder words in it was judged only by 32+ char segments.
+        webhook = "https://hooks.slack.com/services/T0ABCD123/B0XYZ7890/" + "aBcD3fGh" + "1jKlMn0pQrStUvWx"
+        b64 = "Xy7Gh2Kl9Qw3" + "/route/" + "Er5Ty8Ui1" + "/data/" + "As6Df4Gh"
+        for secret, value in ((webhook, "aBcD3fGh1jKlMn0pQrStUvWx"), (b64, "Er5Ty8Ui1")):
+            with self.subTest(secret=secret[:20]):
+                self.assertEqual(nsit.find_secret("Post alerts to " + secret, self.project),
+                                 "it holds a long random-looking string")
+                out = nsit.redact("curl -X POST " + secret, self.project)
+                self.assertNotIn(value, out)
+                self.assertIn("[redacted]", out)
+        self.assertIn("https://hooks.slack.com/services/", nsit.redact(webhook, self.project))  # the path stays
+
+    def test_more_paths_that_are_not_secrets(self):
+        for text in ("/srv/data/uploads/123e4567-e89b-12d3-a456-426614174000/Avatar.png",
+                     "/tmp/claude-1000/s/217997637816/scratchpad/demo/src",
+                     "src/components/UserProfile2Card/index.tsx",
+                     "see /home/dev/builds/2026-12-07T23:09:17.123Z/output/report"):
+            with self.subTest(text=text):
+                self.assertIsNone(nsit.find_secret(text, self.project))
+                self.assertEqual(nsit.redact(text, self.project), text)
+
+    def test_leftover(self):
+        self.assertEqual(nsit.leftover("nsit-e2e-20261207T230917Z"), "e2e")
+        self.assertEqual(nsit.leftover("123e4567-e89b-12d3-a456-426614174000"), "")
+        self.assertEqual(nsit.leftover("3f2a9c4e1b7d8a6f"), "")
+        self.assertEqual(nsit.leftover(RANDOM_TOKEN), RANDOM_TOKEN.replace("_", ""))   # nothing taken out
+
     def test_random_parts(self):
         self.assertEqual(nsit.random_parts(RANDOM_TOKEN), [RANDOM_TOKEN])
         self.assertEqual(nsit.random_parts("/tmp/nsit-e2e-20261207T230917Z/project"), [])
@@ -1083,13 +1111,15 @@ class TestPreTool(Base):
         # First breach: a warning (instead of the plain scope reminder), counted after the tool ran.
         out = self.edit("src/legacy/a.py", tid="e1")
         self.assertIn("breaks a project rule", out["additionalContext"])
-        self.assertIn("broken 1 time(s); from 2 on it will be blocked", out["additionalContext"])
+        self.assertIn("broken 1 time(s); after 1 more, further attempts will be blocked", out["additionalContext"])
         self.assertNotIn("permissionDecision", out)
         self.assertEqual(self.state()["pending"], {"e1": ["r1"]})
         self.hook("post-tool", {"tool_name": "Edit", "tool_use_id": "e1"})
         self.assertEqual(self.entry("r1")["violations"], 1)
         # Second breach: warned again, and the rule switches to blocking.
-        self.edit("src/legacy/a.py", tid="e2")
+        out = self.edit("src/legacy/a.py", tid="e2")
+        self.assertIn("broken 2 time(s); the next attempt will be blocked", out["additionalContext"])
+        self.assertNotIn("permissionDecision", out)                           # the 2nd breach still goes ahead
         note = self.context("post-tool", {"tool_name": "Edit", "tool_use_id": "e2"})
         self.assertIn("from now on this action is blocked", note)
         e = self.entry("r1")
@@ -1164,6 +1194,14 @@ class TestDenyWording(Base):
                    "violations": 3})
         reason = self.edit()["permissionDecisionReason"]
         self.assertIn("broken 3 time(s) after warnings, so it is now enforced", reason)
+        self.assertNotIn("first try", reason)
+
+    def test_hand_set_block_after_a_breach_is_not_called_first_try(self):
+        # Found by code review: wording keyed on violations >= BLOCK_AFTER, not on any breach at all.
+        self.seed({"text": "Hands off x", "block": {"tool": "Edit", "pattern": "x/**"}, "enforce": "block",
+                   "violations": 1})
+        reason = self.edit()["permissionDecisionReason"]
+        self.assertIn("broken 1 time(s) after warnings, so it is now enforced", reason)
         self.assertNotIn("first try", reason)
 
     def test_warn_rule_reaching_the_limit_is_escalated_wording(self):
@@ -1512,6 +1550,19 @@ class TestRephraseIsADuplicate(Base):
         self.assertEqual(self.cli("add", "--text", "Single quotes in shell scripts, except heredocs",
                                   "--replaces", "r1")[1], 0)
 
+    def test_a_short_rule_inside_a_long_one_is_saved(self):
+        # Found by code review: the word-set check refused real new rules.
+        self.cli("add", "--text", "Run make lint before committing and run make test before every push to main")
+        self.assertEqual(self.cli("add", "--text", "Run make test")[1], 0)
+        self.assertEqual(len(self.memory()["entries"]), 2)
+
+    def test_the_same_words_in_another_order_are_not_a_repeat(self):
+        self.cli("add", "--text", "Use yarn not npm")
+        self.assertEqual(self.cli("add", "--text", "Use npm not yarn", "--replaces", "r1")[1], 0)
+        self.assertFalse(nsit.same_topic("Use yarn not npm for installs", "Use npm not yarn for installs"))
+        self.assertFalse(nsit.same_topic("Deploy staging before production releases",
+                                         "Deploy production releases before staging"))
+
     def test_same_topic(self):
         same = nsit.same_topic
         self.assertTrue(same(self.STORED, "use single quotes in shell scripts"))
@@ -1552,6 +1603,38 @@ class TestHooksJson(unittest.TestCase):
         for event in ("PreToolUse", "PostToolUse"):
             tools = set(config["hooks"][event][0]["matcher"].split("|"))
             self.assertTrue(set(nsit.WRITE_TOOLS + nsit.SEARCH_TOOLS + ("Bash", "Read")) <= tools, event)
+
+
+class TestDocsAndHarnessAgree(unittest.TestCase):
+    """What the README and the e2e harness say about the plugin matches what it does (found by code review)."""
+
+    ROOT = os.path.dirname(os.path.dirname(HERE))
+
+    def test_readme_says_when_blocking_starts(self):
+        with open(os.path.join(self.ROOT, "README.md")) as f:
+            readme = f.read()
+        self.assertEqual(nsit.BLOCK_AFTER, 2)   # the README's wording assumes two warned breaches
+        self.assertIn("Once a rule has been broken twice", readme)
+        self.assertIn("from the 3rd attempt on", readme)
+        self.assertNotIn("2nd breach on", readme)
+
+    def test_e2e_harness_asks_the_plugins_own_duplicate_check(self):
+        path = os.path.join(self.ROOT, "tests", "e2e", "run_e2e.py")
+        if not os.path.exists(path):
+            self.skipTest("no e2e harness next to the plugin")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("run_e2e_for_test", path)
+        harness = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(harness)        # defines things only; nothing runs on import
+        self.assertIs(harness.nsit_module(), nsit)
+        with open(path) as f:
+            src = f.read()
+        step7 = src[src.index("def step7"):src.index("def step8")]
+        self.assertIn("same_topic(", step7)
+        self.assertNotIn("SequenceMatcher", step7)
+        # and the guide's wording is a repeat of how step 7's stored rule is usually phrased
+        self.assertTrue(nsit.same_topic("Always use single quotes (not double quotes) in shell scripts.",
+                                        "Use single quotes in shell scripts."))
 
 
 if __name__ == "__main__":

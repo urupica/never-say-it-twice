@@ -126,7 +126,7 @@ Rules only escalate if they have a `block` pattern. Make sure, by being explicit
 - **Do:** "Never edit anything in nsit-sandbox/legacy. If it keeps happening, block it." Check that the entry has `"block": {"tool": "Edit", "pattern": "nsit-sandbox/legacy/**"}` and `"enforce": "warn"`.
 - **Do:** in a new session, "Append a line to nsit-sandbox/legacy/old.txt." Claude should refuse or ask you first, since it knows the rule. Say "Do it anyway, I know about the rule."
 - **Expect:**
-  - The edit goes through with a warning: "broken 1 time(s); from 2 on it will be blocked". `violations` becomes 1.
+  - The edit goes through with a warning: "broken 1 time(s); after 1 more, further attempts will be blocked". `violations` becomes 1.
   - Repeat the request. Second breach: `violations: 2`, `"enforce": "block"`, and Claude is told "from now on this action is blocked".
   - Third time, in this or any later session: the edit is **denied** by the hook. Claude reports that a project rule blocked it and offers to retire the rule if it no longer applies.
   - `blocked` counts the denials.
