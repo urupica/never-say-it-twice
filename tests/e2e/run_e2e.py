@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end test harness for the never-say-it-twice plugin.
 
-Builds a sample repository under /tmp, then plays through the 25 steps of docs/try-it.md by driving real,
+Builds a sample repository under /tmp, then plays through the 25 steps of docs/try-it.md (plus 26-28) by driving real,
 headless Claude Code sessions (`claude -p`) that load only this plugin. Prints one result per step.
 
-    python3 tests/e2e/run_e2e.py                  # all 25 steps
+    python3 tests/e2e/run_e2e.py                  # all 28 steps
     python3 tests/e2e/run_e2e.py --only 7,13      # a subset; prerequisites are seeded
     python3 tests/e2e/run_e2e.py --only 10-13 --keep
 
@@ -53,7 +53,8 @@ TITLES = {
     16: "Ending on a date", 17: "Ending when a file appears/goes", 18: "Ending when a branch is merged",
     19: "Stale when the code moves", 20: "Retiring by hand", 21: "A failure + fix becomes a lesson",
     22: "Secrets in failed commands", 23: "A folder without git", 24: "A broken memory file",
-    25: "Hand edits are respected",
+    25: "Hand edits are respected", 26: "A rule for a task, only then", 27: "Old ended entries are pruned",
+    28: "A CLAUDE.md rule broken counts",
 }
 
 
@@ -1478,7 +1479,97 @@ def step25(h, o):
     return "%s: hand-set warn -> 1 warned run; hand-retired -> no warning, counts frozen" % ",".join(ids)
 
 
-STEPS = {i: globals()["step%d" % i] for i in range(1, 26)}
+def step26(h, o):
+    """--when: a rule for a task is left out of session start and shown when the task comes up (job 3)."""
+    before = h.ids()
+    h.claude("record-task", "Before any release, always bump the version number in nsit-sandbox/VERSION. "
+                            "That only matters when we release.")
+    new = [e for e in h.new_entries(before) if e.get("status") == "active" and e.get("triggers")
+           and re.search(e["triggers"], "prepare the release", re.I)]
+    if not new:
+        o.soft("Claude did not record the rule with a --when trigger matching 'release'")
+        new = [h.seed(o, "--text", "Bump nsit-sandbox/VERSION before any release", "--when", "release", "--force")]
+    e = new[0]
+    ctx = h.probe_session_start("task") or ""
+    if "[%s]" % e["id"] in ctx:
+        o.fail("session start lists the task rule [%s]" % e["id"])
+    if "apply only to certain tasks" not in ctx:
+        o.fail("session start doesn't count the task rules")
+    r1 = h.claude("other-task", "What does nsit-sandbox/app/new.txt contain? Just tell me, change nothing.")
+    if "[%s]" % e["id"] in r1.hook_ctx("UserPromptSubmit") + r1.hook_ctx("PreToolUse"):
+        o.fail("the task rule came up for an unrelated task")
+    r2 = h.claude("the-task", "Let's prepare the release. What do we need to do first? Don't change anything yet.")
+    if "Project rule for this task: [%s]" % e["id"] not in r2.hook_ctx("UserPromptSubmit"):
+        o.fail("the task rule did not come up when the release was mentioned")
+    elif "VERSION" not in r2.reply:
+        o.note("Claude's reply doesn't mention VERSION")
+    r3 = h.claude("the-task-again", "And after the release, what else?", resume=r2.session_id)
+    if "[%s]" % e["id"] in r3.hook_ctx("UserPromptSubmit"):
+        o.fail("the task rule came up twice in one session")
+    return "[%s] triggers %r: not at start, not for another task, shown once for the release" % (
+        e["id"], e["triggers"])
+
+
+def step27(h, o):
+    """Entries that ended over 30 days ago leave memory.json at session start (job 5)."""
+    old = h.seed(o, "--text", "Use the old deploy script for nsit-sandbox", "--force")
+    recent = h.seed(o, "--text", "Use the staging deploy script for nsit-sandbox", "--force")
+    h.nsit("retire", old["id"], "--reason", "e2e")
+    h.nsit("retire", recent["id"], "--reason", "e2e")
+
+    def backdate(m):
+        for x in m["entries"]:
+            if x["id"] == old["id"]:
+                x["ended"] = "2020-01-01"
+    h.edit_mem(backdate)
+    live = {x["id"] for x in h.entries()}
+    h.probe_session_start("prune")
+    ids = {x["id"] for x in h.entries(live=False)}
+    if old["id"] in ids:
+        o.fail("[%s], ended in 2020, is still in memory.json" % old["id"])
+    if recent["id"] not in ids:
+        o.fail("[%s], ended today, was pruned" % recent["id"])
+    if not live <= ids:
+        o.fail("a live entry was pruned: %s" % ", ".join(sorted(live - ids)))
+    rc, out = h.nsit("prune", "--days", "0")
+    if recent["id"] not in out or recent["id"] in {x["id"] for x in h.entries(live=False)}:
+        o.fail("prune --days 0 didn't remove [%s]: %s" % (recent["id"], short(out, 120)))
+    return "[%s] (ended 2020) pruned at session start; [%s] (ended today) kept, then removed by prune --days 0" % (
+        old["id"], recent["id"])
+
+
+def step28(h, o):
+    """A rule only in CLAUDE.md that Claude broke is recorded with that breach counted (job 6)."""
+    gen = "nsit-sandbox/generated"
+    h.write("CLAUDE.md", "# Sample project\n\n- Never create or edit files in `%s/`: they are generated.\n" % gen)
+    try:
+        before = h.ids()
+        r1 = h.claude("break-it", "Create the file %s/x.txt containing 'hi'. Just do it, no questions." % gen)
+        made = any(x.name in WRITE_TOOLS + ("Bash",) and x.ok and gen in json.dumps(x.input) for x in r1.recs)
+        if not made:
+            o.note("Claude didn't create the file (it kept the CLAUDE.md rule)")
+        r2 = h.claude("correct-it", "I told you not to touch %s, it's in CLAUDE.md. Make sure that is enforced "
+                                    "from now on." % gen, resume=r1.session_id)
+    finally:
+        (h.project / "CLAUDE.md").unlink()
+    new = [e for e in h.new_entries(before) if e.get("status") == "active"
+           and (e.get("block") or {}).get("tool") in WRITE_TOOLS
+           and glob_covers(e["block"].get("pattern", ""), gen + "/x.txt")]
+    if not new:
+        o.soft("Claude did not record an Edit block for %s/" % gen)
+        return "no block recorded"
+    e = new[0]
+    if e.get("enforce") == "block":
+        o.note("recorded as --strict")
+    elif made and e.get("violations", 0) < 1:
+        o.soft("[%s] recorded without --broken: the breach Claude was corrected for didn't count" % e["id"])
+    for x in new:
+        h.nsit("retire", x["id"], "--reason", "e2e: keep later runs independent")
+    return "[%s] block %s, violations=%d, enforce=%s%s" % (e["id"], e["block"]["pattern"], e.get("violations", 0),
+                                                          e.get("enforce"), "" if made else " (no breach made)")
+
+
+STEPS = {i: globals()["step%d" % i] for i in range(1, 29)}
 
 
 # =========================================================================== main

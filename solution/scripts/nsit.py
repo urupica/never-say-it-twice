@@ -352,6 +352,8 @@ def fmt(e):
     s += " (%s, %s" % (e.get("who", "?"), e.get("when", "?"))
     if e.get("scope"):
         s += "; applies to %s" % ", ".join(e["scope"])
+    if e.get("triggers"):
+        s += "; for tasks matching %s" % e["triggers"]
     if e.get("until"):
         s += "; until %s" % describe_until(e["until"])
     if e.get("block"):
@@ -514,6 +516,7 @@ def hook_session_start(data, project):
 
     mem = load(project)
     before = json.dumps(mem, sort_keys=True)
+    prune(mem, PRUNE_DAYS)
     ended, stale = [], []
     for e in active(mem):
         reason = check_until(project, e)
@@ -554,11 +557,15 @@ LIST_MAX = 10       # ended / stale entries listed at session start
 def memory_brief(mem, housekeeping=()):
     """The rules and lessons Claude must know, within BRIEF_MAX characters: lessons first, newest first."""
     live = [e for e in active(mem) if e.get("status") == "active"]
-    rules = [e for e in live if e.get("kind") != "lesson" and not e.get("scope")]
-    lessons = [e for e in live if e.get("kind") == "lesson" and not e.get("scope")]
-    scoped = [e for e in live if e.get("scope")]
+    rules = [e for e in live if e.get("kind") != "lesson" and not e.get("scope") and not e.get("triggers")]
+    lessons = [e for e in live if e.get("kind") == "lesson" and not e.get("scope") and not e.get("triggers")]
+    scoped = [e for e in live if e.get("scope") and not e.get("triggers")]
+    tasks = [e for e in live if e.get("triggers")]
     head = ["# Project memory (never-say-it-twice plugin, stored in %s)" % MEM_REL.replace(os.sep, "/")]
     tail = list(housekeeping)
+    if tasks:
+        tail = ["", "%d more rule(s) apply only to certain tasks; they are shown when the task comes up."
+                % len(tasks)] + tail
     if scoped:
         tail = ["", "%d more rule(s) apply only to specific paths; they are shown when you touch those files."
                 % len(scoped)] + tail
@@ -606,21 +613,44 @@ DECISION_RE = re.compile(
     r"(that|it|this) ?'?(s|is) wrong|actually|instead|stop \w+ing|not like that)\b|^\s*no[,.!]", re.I)
 
 
+def task_notes(project, text, st, agent=None):
+    """Rules tied to a task (--when) whose trigger matches this text: shown once per session (and subagent)."""
+    if not text or not os.path.exists(mem_path(project)):
+        return []
+    notes = []
+    for e in active(load(project)):
+        key = "%s#task%s" % (e["id"], "@" + agent if agent else "")
+        if e.get("status") != "active" or not e.get("triggers") or key in st["shown"]:
+            continue
+        try:
+            hit = re.search(e["triggers"], text, re.I)
+        except re.error:
+            hit = e["triggers"].lower() in text.lower()
+        if hit:
+            st["shown"].append(key)
+            notes.append("Project rule for this task: " + fmt(e))
+    return notes
+
+
 def hook_prompt(data, project):
     prompt = data.get("prompt") or ""
     decision = not prompt.lstrip().startswith("/") and bool(DECISION_RE.search(prompt))
     sid = data.get("session_id")
     st = load_state(sid)
-    if st.get("decision_turn") or decision:          # the flag only ever covers the latest prompt
+    notes = task_notes(project, prompt, st)
+    if st.get("decision_turn") or decision or notes:  # the flag only ever covers the latest prompt
         st["decision_turn"] = decision
         save_state(sid, st)
-    if not decision:
-        return
-    emit("UserPromptSubmit",
-         "never-say-it-twice: if this message states a rule, decision or preference that should outlast "
-         "this session, record it with the `remember` skill (who: %s, when: %s; include the reason, and a "
-         "--scope/--until/--block if the user implied one). If an existing entry says otherwise, replace it "
-         "with --replaces. Otherwise ignore this note." % (git_user(project), today()))
+    if decision:
+        notes.append(
+            "never-say-it-twice: if this message states a rule, decision or preference that should outlast "
+            "this session, record it with the `remember` skill (who: %s, when: %s; include the reason, and a "
+            "--scope/--when/--until/--block if the user implied one). If the user is correcting you for breaking "
+            "a rule they had already given (in CLAUDE.md or earlier), record it with --block and --broken, so "
+            "the breach counts. If an existing entry says otherwise, replace it with --replaces. Otherwise "
+            "ignore this note." % (git_user(project), today()))
+    if notes:
+        emit("UserPromptSubmit", "\n".join(notes))
 
 
 def tool_paths(data, project):
@@ -772,6 +802,8 @@ def hook_pre_tool(data, project):
                 any(path_matches(r, p) for r in rels for p in e["scope"]):
             st["shown"].append(key)
             notes.append("Project rule for these files: " + fmt(e))
+    if cmd or rels:                               # a task shows in its commands and in the files it touches
+        notes += task_notes(project, " ".join([cmd] + rels), st, agent)
     if mem_changed:
         save(project, mem)
     save_state(sid, st)
@@ -996,7 +1028,14 @@ def cmd_add(a, project):
     if not (a.text or "").strip():
         sys.exit("--text is empty.")
     scope = [s.strip() for item in (a.scope or []) for s in item.split(",") if s.strip()]
-    fields = [a.text, a.why, a.who, a.until, a.block] + scope
+    fields = [a.text, a.why, a.who, a.until, a.block, a.when] + scope
+    if a.when:
+        try:
+            re.compile(a.when)
+        except re.error as exc:
+            sys.exit("--when regex does not compile: %s" % exc)
+    if a.broken and not a.block:
+        sys.exit("--broken needs --block: it counts a breach of the action the rule blocks.")
     for f in fields:
         why = find_secret(f, project)
         if why:
@@ -1022,7 +1061,11 @@ def cmd_add(a, project):
     if a.block:
         e["block"] = parse_block(a.block)
         e["enforce"] = "block" if a.strict else "warn"
-        e["violations"] = 0
+        e["violations"] = 1 if a.broken else 0
+        if a.broken:
+            e["last_violation"] = today()
+    if a.when:
+        e["triggers"] = a.when.strip()
     e["refs"] = existing_refs(project, e["text"], scope)
     if old:
         old.update(status="replaced", replaced_by=eid, ended=today())
@@ -1049,6 +1092,35 @@ def cmd_list(a, project):
         if status == "replaced" and e.get("replaced_by"):
             mark += " → [%s]" % e["replaced_by"]
         print("- " + fmt(e) + mark)
+
+
+PRUNE_DAYS = 30     # ended entries older than this leave memory.json at session start
+
+
+def prune(mem, days):
+    """Drop entries that ended at least `days` ago. Ids are never reused (next_id stays)."""
+    cutoff = (today_date() - datetime.timedelta(days=days)).isoformat()
+    keep, gone = [], []
+    for e in mem["entries"]:
+        ended = e.get("ended") or ""
+        if e.get("status", "active") not in ACTIVE and ended and ended <= cutoff:
+            gone.append(e)
+        else:
+            keep.append(e)
+    mem["entries"] = keep
+    return gone
+
+
+def cmd_prune(a, project):
+    if not os.path.exists(mem_path(project)):
+        print("Nothing remembered yet.")
+        return
+    mem = load(project)
+    gone = prune(mem, PRUNE_DAYS if a.days is None else max(a.days, 0))
+    if gone:
+        save(project, mem)
+    print("Removed %d ended entr%s%s" % (len(gone), "y" if len(gone) == 1 else "ies",
+                                         ": " + ", ".join(e["id"] for e in gone) if gone else ""))
 
 
 def cmd_retire(a, project):
@@ -1078,6 +1150,10 @@ def main(argv):
                                      "gone:<path>, or free text")
     add.add_argument("--block", help="action it forbids: Bash:<regex>, Edit:<glob> (any file write) or Read:<glob> (reads, and Grep/Glob searches inside it)")
     add.add_argument("--strict", action="store_true", help="block from the first time, not only after repeats")
+    add.add_argument("--when", help="task it is for, as a regex matched against the user's messages, shell commands "
+                                    "and paths touched, e.g. 'release|deploy': shown only then, not at session start")
+    add.add_argument("--broken", action="store_true",
+                     help="the rule was just broken (the user is correcting you): count that breach now")
     add.add_argument("--replaces", help="id of the entry this one updates")
     add.add_argument("--force", action="store_true", help="save even if a similar entry exists")
     ls = sub.add_parser("list", help="show what is remembered")
@@ -1086,6 +1162,9 @@ def main(argv):
     rt.add_argument("id")
     rt.add_argument("--reason")
     sub.add_parser("path", help="print where the memory file is")
+    pr = sub.add_parser("prune", help="remove ended, replaced and retired entries (history stays in git)")
+    pr.add_argument("--days", type=int, default=None,
+                    help="only those that ended at least this many days ago (default: %d; 0 = all)" % 30)
     a = p.parse_args(argv)
     project = find_project(a.project)
     try:
@@ -1101,6 +1180,8 @@ def run_cli(a, project):
         cmd_list(a, project)
     elif a.cmd == "retire":
         cmd_retire(a, project)
+    elif a.cmd == "prune":
+        cmd_prune(a, project)
     else:
         print(mem_path(project))
     return 0

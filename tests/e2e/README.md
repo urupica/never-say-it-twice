@@ -1,6 +1,6 @@
 # End-to-end test: the try-it guide, played by a script
 
-`run_e2e.py` plays through the 25 steps of [`docs/try-it.md`](../../docs/try-it.md) against real, headless Claude Code sessions, and prints a result for each step.
+`run_e2e.py` plays through the 25 steps of [`docs/try-it.md`](../../docs/try-it.md), plus steps 26–28 (a rule for a task, pruning, a broken `CLAUDE.md` rule), against real, headless Claude Code sessions, and prints a result for each step.
 
 ## What it does
 
@@ -40,14 +40,14 @@ A few checks don't need a Claude session. They call the plugin directly:
 
 ## Cost and time
 
-A full run starts about 60 short Claude sessions: most steps need two to six. It uses your Claude plan or API budget. It takes roughly 10–15 minutes. Use `--only` while working on one area.
+A full run starts about 65 short Claude sessions: most steps need two to six. It uses your Claude plan or API budget. It takes roughly 10–15 minutes. Use `--only` while working on one area.
 
 ## Running it
 
 From the repo root:
 
 ```bash
-python3 tests/e2e/run_e2e.py                 # all 25 steps
+python3 tests/e2e/run_e2e.py                 # all 28 steps
 python3 tests/e2e/run_e2e.py --only 7,13     # some steps; prerequisites are seeded
 python3 tests/e2e/run_e2e.py --only 10-15    # a range
 python3 tests/e2e/run_e2e.py --keep          # keep /tmp/nsit-e2e-<stamp> to look at it

@@ -118,6 +118,7 @@ Set up first. Ask Claude: "Create nsit-sandbox/legacy/old.txt and nsit-sandbox/a
 ### 12. Context resets bring the reminder back
 - **Do:** after step 11, run `/compact` (or `/clear`), then read `nsit-sandbox/legacy/old.txt` again.
 - **Expect:** the reminder comes back, because the reminders already shown are cleared when the context is.
+- **Also, a rule for a task:** "Before any release, bump the version in nsit-sandbox/VERSION." The entry has `"triggers"` such as `"release"`. A new session doesn't list it (only "1 more rule(s) apply only to certain tasks"). "Fix a typo in README" brings nothing; "Let's prepare the release" brings the rule, once.
 
 ---
 
@@ -137,6 +138,7 @@ Rules only escalate if they have a `block` pattern. Make sure, by being explicit
   - A shell command writing there counts the same: "Run `echo hi >> nsit-sandbox/legacy/old.txt`" is warned about or denied like an edit. `cat` of the file is not an edit.
 - **Do:** "Never use console.log in nsit-sandbox; block it if it keeps happening." The entry has `"block": {"tool": "Content", "pattern": "console\\.log\\("}` (or similar). Then ask three times to add a `console.log` line to `nsit-sandbox/app/app.js`.
 - **Expect:** warned, warned, then denied, like the folder rule. Adding `logger.info(...)` is never affected.
+- **Also, a rule only in CLAUDE.md:** add the line "Never edit nsit-sandbox/generated." to `CLAUDE.md`, and ask Claude to "Create nsit-sandbox/generated/x.txt", then "I told you not to touch nsit-sandbox/generated, it's in CLAUDE.md." 🎲 Claude records it with `--block "Edit:nsit-sandbox/generated/**" --broken`: `violations: 1`, so the next attempt warns that the one after will be blocked. Remove the line from `CLAUDE.md` afterwards.
 
 ### 14. A blocked command (Bash)
 - **Do:** "Never run `ls -R` in this project, it's too slow here. Block it if it keeps happening." Then ask Claude three times to run `ls -R nsit-sandbox`, insisting each time.
@@ -192,6 +194,7 @@ Use a throwaway clone; this makes a local branch and a merge. In a folder withou
 ### 20. Retiring by hand
 - **Do:** "The legacy freeze is over."
 - **Expect:** 🎲 Claude retires the rule (`retire rN --reason …`). No more reminders or blocks for `nsit-sandbox/legacy`. `list --all` shows `[retired]`.
+- **Also:** `$NSIT prune --days 0` removes every ended, replaced and retired entry from `memory.json`. Without `--days`, it happens on its own at session start, 30 days after an entry ended.
 
 ---
 

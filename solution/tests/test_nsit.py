@@ -1981,6 +1981,115 @@ class TestBriefStaysUnderTheHookLimit(Base):
         self.assertLess(ctx.index("[r1] Use pnpm"), ctx.index("[r2] Tests live in test/"))  # rules, then lessons
 
 
+class TestTaskRules(Base):
+    """--when: a rule for a task or moment, shown when it comes up and left out everywhere else (job 3)."""
+
+    def prompt(self, text, sid="s1"):
+        return self.hook("prompt", {"prompt": text, "session_id": sid})
+
+    def test_add_stores_and_checks_the_trigger(self):
+        self.assertEqual(self.cli("add", "--text", "Bump CHANGELOG.md before a release", "--why", "users read it",
+                                  "--when", "release|publish")[1], 0)
+        self.assertEqual(self.entry("r1")["triggers"], "release|publish")
+        self.assertIn("--when regex does not compile", str(self.cli("add", "--text", "x y z", "--when", "(")[1]))
+
+    def test_left_out_of_session_start(self):
+        self.seed({"text": "Use pnpm"}, {"text": "Bump CHANGELOG.md before a release", "triggers": "release"})
+        ctx = self.context("session-start", {"source": "startup"})
+        self.assertIn("Use pnpm", ctx)
+        self.assertNotIn("CHANGELOG", ctx)
+        self.assertIn("1 more rule(s) apply only to certain tasks", ctx)
+        self.assertNotIn("CHANGELOG", self.context("subagent-start", {"agent_id": "a1"}))
+
+    def test_shown_when_the_task_comes_up_once_per_session(self):
+        self.seed({"text": "Bump CHANGELOG.md before a release", "triggers": "release|publish"})
+        self.assertIsNone(self.prompt("Fix the login bug"))
+        out = self.prompt("Let's cut the Release now")
+        self.assertIn("Project rule for this task: [r1] Bump CHANGELOG.md", out["additionalContext"])
+        self.assertIsNone(self.prompt("ok, publish it"))                            # once per session
+        self.assertIn("CHANGELOG", self.prompt("release", sid="s2")["additionalContext"])
+
+    def test_a_shell_command_brings_it_up_too(self):
+        self.seed({"text": "Run the smoke tests before deploying", "triggers": r"\bdeploy"})
+        out = self.hook("pre-tool", {"tool_name": "Bash", "tool_input": {"command": "npm run deploy"}})
+        self.assertIn("Project rule for this task", out["additionalContext"])
+        self.assertIsNone(self.hook("pre-tool", {"tool_name": "Bash", "tool_input": {"command": "npm test"}}))
+
+    def test_a_file_touched_brings_it_up_too(self):
+        self.seed({"text": "Regenerate the lockfile after editing dependencies", "triggers": r"package\.json"})
+        self.assertIsNone(self.hook("pre-tool", {"tool_name": "Read", "tool_input": {
+            "file_path": os.path.join(self.project, "src/a.js")}}))
+        out = self.hook("pre-tool", {"tool_name": "Edit", "tool_input": {
+            "file_path": os.path.join(self.project, "package.json"), "old_string": "a", "new_string": "b"}})
+        self.assertIn("Project rule for this task", out["additionalContext"])
+
+    def test_task_note_and_decision_nudge_together(self):
+        self.seed({"text": "Bump CHANGELOG.md before a release", "triggers": "release"})
+        ctx = self.prompt("From now on we always release on Mondays")["additionalContext"]
+        self.assertIn("Project rule for this task", ctx)
+        self.assertIn("--when", ctx)
+
+    def test_retired_task_rules_stay_quiet_and_list_shows_the_trigger(self):
+        self.seed({"text": "Bump CHANGELOG.md", "triggers": "release", "status": "retired"},
+                  {"text": "Tag the commit", "triggers": "release"})
+        ctx = self.prompt("release please")["additionalContext"]
+        self.assertNotIn("CHANGELOG", ctx)
+        self.assertIn("for tasks matching release", self.cli("list")[0])
+
+
+class TestPruneEndedEntries(Base):
+    """Ended entries don't pile up in memory.json (job 5). TODAY is 2026-12-04."""
+
+    def seed_mix(self):
+        self.seed({"text": "old retired", "status": "retired", "ended": "2026-10-01"},
+                  {"text": "recent retired", "status": "retired", "ended": "2026-11-30"},
+                  {"text": "old replaced", "status": "replaced", "ended": "2026-09-01", "replaced_by": "r4"},
+                  {"text": "live"},
+                  {"text": "old expired", "status": "expired", "ended": "2026-01-01"},
+                  {"text": "stale but live", "status": "stale", "ended": "2026-01-01"})
+
+    def test_session_start_drops_entries_ended_over_30_days_ago(self):
+        self.seed_mix()
+        self.context("session-start", {"source": "startup"})
+        self.assertEqual([e["id"] for e in self.memory()["entries"]], ["r2", "r4", "r6"])
+        self.assertEqual(self.memory()["next_id"], 7)                             # ids are never reused
+
+    def test_prune_command(self):
+        self.seed_mix()
+        out, code = self.cli("prune")
+        self.assertEqual(code, 0)
+        self.assertIn("Removed 3 ended entries: r1, r3, r5", out)
+        out, _ = self.cli("prune", "--days", "0")
+        self.assertIn("Removed 1 ended entry: r2", out)
+        self.assertEqual([e["id"] for e in self.memory()["entries"]], ["r4", "r6"])
+
+    def test_prune_without_a_memory(self):
+        self.assertIn("Nothing remembered yet", self.cli("prune")[0])
+        self.assertFalse(os.path.exists(self.mem_file()))
+
+
+class TestCountTheBreachThatWasJustCorrected(Base):
+    """--broken: a rule from CLAUDE.md that Claude just broke is recorded with that breach counted (job 6)."""
+
+    def test_broken_counts_one_breach(self):
+        self.assertEqual(self.cli("add", "--text", "Never edit generated/", "--block", "Edit:generated/**",
+                                  "--broken")[1], 0)
+        e = self.entry("r1")
+        self.assertEqual((e["violations"], e["enforce"], e["last_violation"]), (1, "warn", "2026-12-04"))
+        tool = {"tool_name": "Write", "tool_input": {"file_path": os.path.join(self.project, "generated/a.py")}}
+        out = self.hook("pre-tool", dict(tool, tool_use_id="w1"))
+        self.assertIn("It has now been broken 2 time(s); the next attempt will be blocked", out["additionalContext"])
+        self.hook("post-tool", {"tool_name": "Write", "tool_use_id": "w1"})
+        self.assertEqual(self.hook("pre-tool", dict(tool, tool_use_id="w2"))["permissionDecision"], "deny")
+
+    def test_broken_needs_a_block(self):
+        self.assertIn("--broken needs --block", str(self.cli("add", "--text", "x y z", "--broken")[1]))
+
+    def test_the_correction_nudge_mentions_it(self):
+        ctx = self.context("prompt", {"prompt": "I told you not to touch generated/, it's in CLAUDE.md"})
+        self.assertIn("--block and --broken", ctx)
+
+
 class TestDocsAndHarnessAgree(unittest.TestCase):
     """What the README and the e2e harness say about the plugin matches what it does (found by code review)."""
 

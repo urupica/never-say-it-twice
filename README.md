@@ -32,10 +32,10 @@ To try it from a clone of this repo without installing it, run `./try-plugin ~/s
 |---|---|
 | **Remember what was agreed, and why** | When a message sounds like a decision or a correction ("always…", "never…", "we decided…", "leave X alone until…", "I told you…", "that's wrong"), a hook nudges Claude to record it with the `remember` skill. If the turn ends with nothing recorded, a `Stop` hook asks Claude once more, at most once per message. The entry keeps the text, the reason, who (the git user) and when (today). At the start of every session, global rules and lessons are put in Claude's context. |
 | **Know when a rule stops applying** | A rule can end on a condition: `date:2026-12-24`, `merged:<branch>`, `exists:<path>`, `gone:<path>`, or free text. Each session start checks the conditions, ends the entries whose condition is met, and tells Claude once. Paths named in a rule are remembered, and when they disappear the rule is marked **stale**, so Claude asks you what to do with it. If the path comes back, the rule is active again. The same goes for the project's own `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`: a line naming a project file that no longer exists is reported at session start, and Claude proposes an edit to it. |
-| **Apply a rule only where it belongs** | A rule with `--scope "src/legacy/**"` is not in the session-start context. It is shown the first time Claude reads, edits, searches or runs a command touching those paths, once per session, and again after `/clear` or `/compact`. |
+| **Apply a rule only where it belongs** | A rule with `--scope "src/legacy/**"` is not in the session-start context. It is shown the first time Claude reads, edits, searches or runs a command touching those paths, once per session, and again after `/clear` or `/compact`. A rule for a task or moment, `--when "release\|publish"`, is also left out of session start, and shown once when your message, a shell command or a file touched matches the task. |
 | **Learn from what went wrong** | When a Bash command fails, the failure is remembered for the session, with secrets redacted. When a similar command then works, Claude is told "earlier X failed, now Y worked" and asked to record a **lesson**. Lessons are shown at every session start. |
-| **Keep the instructions clean** | `add` refuses an entry that repeats or rephrases an existing one, and points to `--replaces rN`. Replacing marks the old entry `replaced` and links both, so there is never a second, contradicting line. After every `add`, related entries and `CLAUDE.md` lines are shown, so Claude retires a contradicting entry or proposes an edit to the contradicting line. Ended, replaced and retired entries leave the context. |
-| **Stop a rule being broken again** | A rule can name an action: `--block "Edit:src/legacy/**"` (edits there, also by shell commands like `sed -i` or `>`), `"Bash:git push --force"`, `"Read:secrets/**"` (reads, searches and `cat` there), or what is written: `"Content:console\.log\("`. Breaking it is warned about and counted. Once a rule has been broken twice, a `PreToolUse` hook **denies** the action from the 3rd attempt on and says why. `--strict` blocks from the first try. |
+| **Keep the instructions clean** | `add` refuses an entry that repeats or rephrases an existing one, and points to `--replaces rN`. Replacing marks the old entry `replaced` and links both, so there is never a second, contradicting line. After every `add`, related entries and `CLAUDE.md` lines are shown, so Claude retires a contradicting entry or proposes an edit to the contradicting line. Ended, replaced and retired entries leave the context, and leave `memory.json` 30 days after they end (`nsit prune` does it now), so the file stays short. |
+| **Stop a rule being broken again** | A rule can name an action: `--block "Edit:src/legacy/**"` (edits there, also by shell commands like `sed -i` or `>`), `"Bash:git push --force"`, `"Read:secrets/**"` (reads, searches and `cat` there), or what is written: `"Content:console\.log\("`. Breaking it is warned about and counted. Once a rule has been broken twice, a `PreToolUse` hook **denies** the action from the 3rd attempt on and says why. `--strict` blocks from the first try. When you correct Claude for breaking a rule that was only written in `CLAUDE.md`, Claude records it with `--broken`, so that breach already counts. |
 
 **Never keep a secret.** Every field of an entry is checked before it is saved. That covers:
 - known key shapes: provider API keys, GitHub tokens, private keys, passwords in URLs, bearer and basic auth
@@ -112,9 +112,9 @@ $NSIT path                    # where the memory file is
 `add` options:
 
 - `--kind rule|decision|lesson`, `--why`, `--who` (defaults to the git user), `--source user|failure|claude`
-- `--scope <glob>` (repeatable)
+- `--scope <glob>` (repeatable), `--when <regex>` (a task: matched against your messages and shell commands)
 - `--until date:YYYY-MM-DD|merged:<branch>|exists:<path>|gone:<path>|<free text>`
-- `--block Bash:<regex>|Edit:<glob>|Read:<glob>|Content:<regex>`, `--strict`
+- `--block Bash:<regex>|Edit:<glob>|Read:<glob>|Content:<regex>`, `--strict`, `--broken` (count one breach now)
 - `--replaces rN`, `--force` (save even if it looks like a repeat)
 
 `Edit:` covers Edit, Write, MultiEdit and NotebookEdit, and shell commands that write into the area: redirects, `tee`, `rm`, `touch`, `sed -i`, `mv`, the target of `cp`, `git checkout --`. `Read:` also covers Grep and Glob searches, and shell commands naming a path, inside the area. `Content:` matches the new text of an edit, anywhere or within `--scope`.
@@ -124,7 +124,7 @@ $NSIT path                    # where the memory file is
 | Hook | Matcher | What it does |
 |---|---|---|
 | `SessionStart` | (all: startup, resume, clear, compact) | Checks end conditions and stale paths, saves changes, and gives Claude the global rules, the lessons, what ended or went stale, and how to record. |
-| `UserPromptSubmit` | (none: every prompt) | If the prompt sounds like a decision or a correction, reminds Claude to record it, with who and when filled in. |
+| `UserPromptSubmit` | (none: every prompt) | Shows `--when` rules whose task the prompt mentions, once per session. If the prompt sounds like a decision or a correction, reminds Claude to record it, with who and when filled in. |
 | `PreToolUse` | `Bash\|Read\|Grep\|Glob\|Edit\|Write\|MultiEdit\|NotebookEdit` | Shows scoped rules for the paths involved, once per session. For block rules: warns, or denies once a rule was broken twice or is `--strict`. |
 | `PostToolUse` | same | Counts a breach that went ahead after a warning. Notices "a failed command now works" and asks for a lesson. |
 | `PostToolUseFailure` | `Bash` | Keeps the failed command and error for the session, redacted, and asks Claude to record a lesson once it finds what works. |
@@ -136,8 +136,8 @@ All of it is `solution/scripts/nsit.py`: `nsit.py hook <event>` for the hooks, a
 
 ## Tests
 
-- **Unit tests:** `python3 -m unittest discover -s solution/tests`, 211 tests. Each runs in its own temporary folder, with git and every subprocess mocked, so nothing touches your files or your config.
-- **End to end:** `python3 tests/e2e/run_e2e.py` builds a sample repo in `/tmp` and plays through the 25 steps of [`docs/try-it.md`](docs/try-it.md). It drives real headless Claude Code sessions that load only this plugin, then prints PASS / FAIL / SOFT per step and cleans up. A full run is about 60 short sessions on your own Claude usage; `--only 7,13` runs a few. See [`tests/e2e/README.md`](tests/e2e/README.md).
+- **Unit tests:** `python3 -m unittest discover -s solution/tests`, 224 tests. Each runs in its own temporary folder, with git and every subprocess mocked, so nothing touches your files or your config.
+- **End to end:** `python3 tests/e2e/run_e2e.py` builds a sample repo in `/tmp` and plays through the 25 steps of [`docs/try-it.md`](docs/try-it.md), plus steps 26–28 for its task-rule, pruning and `--broken` lines. It drives real headless Claude Code sessions that load only this plugin, then prints PASS / FAIL / SOFT per step and cleans up. A full run is about 65 short sessions on your own Claude usage; `--only 7,13` runs a few. See [`tests/e2e/README.md`](tests/e2e/README.md).
 - **By hand:** [`docs/try-it.md`](docs/try-it.md) is a guided tour of 25 things to try on any folder, from simple to complex, with what to expect.
 
 ## Known limits
