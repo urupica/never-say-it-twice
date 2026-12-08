@@ -532,34 +532,69 @@ def hook_session_start(data, project):
     if json.dumps(mem, sort_keys=True) != before and os.path.exists(mem_path(project)):
         save(project, mem)
 
+    housekeeping = []
+    if ended:
+        housekeeping += ["", "These rules ended since the last session. Tell the user in one line:"]
+        housekeeping += ["- [%s] %s — %s" % (e["id"], e["text"], e["ended_reason"]) for e in ended[:LIST_MAX]]
+    if stale:
+        housekeeping += ["", "These entries may be stale because the code moved. Ask the user, then update one "
+                             "(add --replaces ID) or retire it:"]
+        housekeeping += ["- [%s] %s — %s" % (e["id"], e["text"], e["stale_reason"]) for e in stale[:LIST_MAX]]
+    old_lines = stale_instructions(project)
+    if old_lines:
+        housekeeping += ["", "These instruction lines may be stale: they name files that no longer exist. Tell the "
+                             "user, and propose an edit to each line (point it at the new place, or drop it):"] + old_lines
+    emit("SessionStart", memory_brief(mem, housekeeping))
+
+
+BRIEF_MAX = 8000    # Claude Code moves hook context over 10,000 characters to a file Claude isn't told to read
+LIST_MAX = 10       # ended / stale entries listed at session start
+
+
+def memory_brief(mem, housekeeping=()):
+    """The rules and lessons Claude must know, within BRIEF_MAX characters: lessons first, newest first."""
     live = [e for e in active(mem) if e.get("status") == "active"]
     rules = [e for e in live if e.get("kind") != "lesson" and not e.get("scope")]
     lessons = [e for e in live if e.get("kind") == "lesson" and not e.get("scope")]
     scoped = [e for e in live if e.get("scope")]
-
-    lines = ["# Project memory (never-say-it-twice plugin, stored in %s)" % MEM_REL.replace(os.sep, "/")]
-    if rules:
-        lines += ["", "Rules and decisions for this project. Follow them:"] + ["- " + fmt(e) for e in rules]
-    if lessons:
-        lines += ["", "Lessons learned (how this project really works):"] + ["- " + fmt(e) for e in lessons]
+    head = ["# Project memory (never-say-it-twice plugin, stored in %s)" % MEM_REL.replace(os.sep, "/")]
+    tail = list(housekeeping)
     if scoped:
-        lines += ["", "%d more rule(s) apply only to specific paths; they are shown when you touch those files." % len(scoped)]
-    if ended:
-        lines += ["", "These rules ended since the last session. Tell the user in one line:"]
-        lines += ["- [%s] %s — %s" % (e["id"], e["text"], e["ended_reason"]) for e in ended]
-    if stale:
-        lines += ["", "These entries may be stale because the code moved. Ask the user, then update one "
-                      "(add --replaces ID) or retire it:"]
-        lines += ["- [%s] %s — %s" % (e["id"], e["text"], e["stale_reason"]) for e in stale]
-    old_lines = stale_instructions(project)
-    if old_lines:
-        lines += ["", "These instruction lines may be stale: they name files that no longer exist. Tell the user, "
-                      "and propose an edit to each line (point it at the new place, or drop it):"] + old_lines
-    lines += ["", "Keeping the memory: when the user states a rule, decision or preference worth keeping "
-                  "beyond this session, or a failure teaches you how the project works, record it with the "
-                  "`remember` skill. The command is: %s add --kind rule|decision|lesson --text \"...\" --why \"...\" "
-                  "(see `%s --help`). Never put secret values in it." % (CLI, CLI)]
-    emit("SessionStart", "\n".join(lines))
+        tail = ["", "%d more rule(s) apply only to specific paths; they are shown when you touch those files."
+                % len(scoped)] + tail
+    tail += ["", "Keeping the memory: when the user states a rule, decision or preference worth keeping "
+                 "beyond this session, or a failure teaches you how the project works, record it with the "
+                 "`remember` skill. The command is: %s add --kind rule|decision|lesson --text \"...\" --why \"...\" "
+                 "(see `%s --help`). Never put secret values in it." % (CLI, CLI)]
+    budget = BRIEF_MAX - len("\n".join(head + tail)) - 200
+    kept, left = set(), 0
+    for e in sorted(lessons, key=lambda e: e.get("when", ""), reverse=True) + \
+            sorted(rules, key=lambda e: e.get("when", ""), reverse=True):
+        size = len(fmt(e)) + 3
+        if size <= budget:
+            kept.add(e["id"])
+            budget -= size
+        else:
+            left += 1
+    body = []
+    if any(e["id"] in kept for e in rules):
+        body += ["", "Rules and decisions for this project. Follow them:"] + \
+                ["- " + fmt(e) for e in rules if e["id"] in kept]
+    if any(e["id"] in kept for e in lessons):
+        body += ["", "Lessons learned (how this project really works):"] + \
+                ["- " + fmt(e) for e in lessons if e["id"] in kept]
+    if left:
+        body += ["", "%d more entries didn't fit here: run `%s list` to see them." % (left, CLI)]
+    return "\n".join(head + body + tail)
+
+
+def hook_subagent_start(data, project):
+    """Subagents start without the session's context: give them the project's rules and lessons too."""
+    if not os.path.exists(mem_path(project)):
+        return
+    mem = load(project)
+    if any(e.get("status") == "active" for e in active(mem)):
+        emit("SubagentStart", memory_brief(mem))
 
 
 DECISION_RE = re.compile(
@@ -616,7 +651,62 @@ def tool_paths(data, project):
     return [r] if r else []
 
 
-def block_matches(block, tool, cmd, rels):
+WRITE_CMDS = {"rm", "rmdir", "unlink", "truncate", "touch", "chmod", "chown", "tee", "mkdir", "shred"}
+TARGET_LAST_CMDS = {"cp", "ln", "install", "rsync"}       # only their last argument is written
+SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|&\n]")
+REDIRECT = re.compile(r"(?:^|[^0-9&<>])>>?\s*([^\s;&|<>]+)")
+
+
+def bash_write_targets(cmd):
+    """Paths a shell command writes to, changes or removes: redirects, rm/touch/tee…, sed -i, mv, cp's target."""
+    targets = [m.group(1) for m in REDIRECT.finditer(cmd) if not m.group(1).startswith(("&", "/dev/"))]
+    for seg in SEGMENT_SPLIT.split(REDIRECT.sub(" ", cmd)):
+        seg = re.sub(r"<+\s*\S+", " ", seg)                    # input redirects and heredocs are read, not written
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            toks = seg.split()
+        while toks and (re.match(r"^\w+=", toks[0]) or toks[0] in ("sudo", "env", "command", "nohup")):
+            toks = toks[1:]
+        if not toks:
+            continue
+        prog, args, flags, skip = os.path.basename(toks[0]), [], [], False
+        for t in toks[1:]:
+            if skip:                                               # the script after -e is code, not a file
+                skip = False
+            elif t.startswith("-"):
+                flags.append(t)
+                skip = t in ("-e", "--expression") or (len(t) > 2 and t[0] == "-" != t[1] and t.endswith("e"))
+            else:
+                args.append(t)
+        if prog in WRITE_CMDS or prog == "mv":
+            targets += args
+        elif prog in TARGET_LAST_CMDS and args:
+            targets.append(args[-1])
+        elif prog in ("sed", "perl") and any(f == "--in-place" or re.match(r"^-[a-zA-Z]*i", f) for f in flags):
+            has_e = any(f in ("-e", "--expression") or (f[1:2] != "-" and f.endswith("e")) for f in flags)
+            targets += args[1:] if prog == "sed" and not has_e else args
+        elif prog == "git" and args[:1] in (["checkout"], ["restore"], ["rm"], ["mv"]):
+            targets += args[1:]
+    return targets
+
+
+def tool_content(data):
+    """The new text an edit tool is about to write."""
+    ti = data.get("tool_input") or {}
+    parts = [ti.get("new_string"), ti.get("content"), ti.get("new_source")]
+    parts += [e.get("new_string") for e in ti.get("edits") or [] if isinstance(e, dict)]
+    return "\n".join(p for p in parts if isinstance(p, str))
+
+
+def block_matches(block, tool, cmd, rels, content=None, project=None, cwd=None, scope=None):
+    """Does this tool call do what the rule forbids?
+
+    Bash:<regex> matches a command. Read:<glob> matches reading or searching the area, also with a shell
+    command that names a path there (cat, less, grep). Edit:<glob> matches the edit tools there, and a
+    shell command that writes there (redirect, rm, sed -i, mv, cp to it). Content:<regex> matches new
+    text written by an edit tool, anywhere or within the rule's scope.
+    """
     btool, pat = block.get("tool"), block.get("pattern", "")
     if btool == "Bash":
         if tool != "Bash":
@@ -625,6 +715,22 @@ def block_matches(block, tool, cmd, rels):
             return re.search(pat, cmd) is not None
         except re.error:
             return pat in cmd
+    if btool == "Content":
+        if tool not in WRITE_TOOLS or not content:
+            return False
+        if scope and not any(path_matches(r, p) for r in rels for p in scope):
+            return False
+        try:
+            return re.search(pat, content) is not None
+        except re.error:
+            return pat in content
+    if tool == "Bash":
+        if btool == "Read":
+            return any(path_matches(r, pat) for r in rels)
+        if project is None:
+            return False
+        written = [to_rel(project, t, cwd) for t in bash_write_targets(cmd)]
+        return any(r and path_matches(r, pat) for r in written)
     group = WRITE_TOOLS if btool in WRITE_TOOLS else ("Read",) + SEARCH_TOOLS
     return tool in group and any(path_matches(r, pat) for r in rels)
 
@@ -639,11 +745,14 @@ def hook_pre_tool(data, project):
     mem, sid = load(project), data.get("session_id")
     st = load_state(sid)
     rels = tool_paths(data, project)
+    content = tool_content(data) if tool in WRITE_TOOLS else None
+    agent = data.get("agent_id")
     denies, notes, mem_changed = [], [], False
     for e in active(mem):
         if e.get("status") != "active":
             continue
-        if e.get("block") and block_matches(e["block"], tool, cmd, rels):
+        if e.get("block") and block_matches(e["block"], tool, cmd, rels, content, project,
+                                            data.get("cwd") or project, e.get("scope")):
             if e.get("enforce") == "block" or e.get("violations", 0) >= BLOCK_AFTER:
                 e["blocked"] = e.get("blocked", 0) + 1
                 mem_changed = True
@@ -658,9 +767,10 @@ def hook_pre_tool(data, project):
                                 "after %d more, further attempts will be blocked." % (BLOCK_AFTER - n)))
                 st["pending"].setdefault(data.get("tool_use_id", ""), []).append(e["id"])
             continue
-        if e.get("scope") and e["id"] not in st["shown"] and \
+        key = "%s@%s" % (e["id"], agent) if agent else e["id"]     # once per session, and once per subagent
+        if e.get("scope") and key not in st["shown"] and \
                 any(path_matches(r, p) for r in rels for p in e["scope"]):
-            st["shown"].append(e["id"])
+            st["shown"].append(key)
             notes.append("Project rule for these files: " + fmt(e))
     if mem_changed:
         save(project, mem)
@@ -777,8 +887,14 @@ def hook_stop(data, project):
 
 
 def hook_session_end(data, project):
-    """Nothing of a session outlives it except memory.json."""
-    drop_state(data.get("session_id"))
+    """Failed commands never outlive their session. Only the list of reminders already shown stays, so a
+    resumed session (claude --resume) doesn't repeat them; it goes with the 2-day pruning."""
+    sid = data.get("session_id")
+    st = load_state(sid)
+    if not st["shown"]:
+        drop_state(sid)
+        return
+    save_state(sid, {"shown": st["shown"]})
 
 
 HOOKS = {
@@ -788,6 +904,7 @@ HOOKS = {
     "post-tool": hook_post_tool,
     "post-failure": hook_post_failure,
     "stop": hook_stop,
+    "subagent-start": hook_subagent_start,
     "session-end": hook_session_end,
 }
 
@@ -823,9 +940,9 @@ def parse_until(s):
 
 def parse_block(s):
     t, sep, p = s.partition(":")
-    if not sep or t not in ("Bash", "Read") + WRITE_TOOLS or not p:
-        sys.exit("--block must look like Bash:<regex>, Edit:<glob> or Read:<glob>")
-    if t == "Bash":
+    if not sep or t not in ("Bash", "Read", "Content") + WRITE_TOOLS or not p:
+        sys.exit("--block must look like Bash:<regex>, Edit:<glob>, Read:<glob> or Content:<regex>")
+    if t in ("Bash", "Content"):
         try:
             re.compile(p)
         except re.error as exc:

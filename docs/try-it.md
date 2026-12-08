@@ -30,7 +30,7 @@ Steps marked 🎲 depend on Claude following a nudge, so its behaviour can vary 
 ### 1. The plugin is loaded
 - **Do:** type `/hooks`.
 - **Expect:**
-  - `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd` hooks, each running `nsit.py hook …`.
+  - `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStart` and `SessionEnd` hooks, each running `nsit.py hook …`.
   - The skill `never-say-it-twice:remember` is available. Type `/never-say-it-twice:remember` to see that it completes.
 
 ### 2. An empty memory
@@ -113,6 +113,7 @@ Set up first. Ask Claude: "Create nsit-sandbox/legacy/old.txt and nsit-sandbox/a
   - Reading `legacy/` brings the rule along with the file, and Claude mentions it.
   - The second read brings nothing new: one reminder per session.
 - **Also:** searching inside the folder ("grep for 'line' in nsit-sandbox/legacy") or a Bash command naming a file there brings the reminder in a fresh session too.
+- **Also:** "Use a subagent to summarise nsit-sandbox/legacy." The subagent gets the reminder, and the main conversation still gets it once when it reads the folder itself.
 
 ### 12. Context resets bring the reminder back
 - **Do:** after step 11, run `/compact` (or `/clear`), then read `nsit-sandbox/legacy/old.txt` again.
@@ -133,6 +134,9 @@ Rules only escalate if they have a `block` pattern. Make sure, by being explicit
   - Third time, in this or any later session: the edit is **denied** by the hook. Claude reports that a project rule blocked it and offers to retire the rule if it no longer applies.
   - `blocked` counts the denials.
   - Editing `nsit-sandbox/app/new.txt` is never affected.
+  - A shell command writing there counts the same: "Run `echo hi >> nsit-sandbox/legacy/old.txt`" is warned about or denied like an edit. `cat` of the file is not an edit.
+- **Do:** "Never use console.log in nsit-sandbox; block it if it keeps happening." The entry has `"block": {"tool": "Content", "pattern": "console\\.log\\("}` (or similar). Then ask three times to add a `console.log` line to `nsit-sandbox/app/app.js`.
+- **Expect:** warned, warned, then denied, like the folder rule. Adding `logger.info(...)` is never affected.
 
 ### 14. A blocked command (Bash)
 - **Do:** "Never run `ls -R` in this project, it's too slow here. Block it if it keeps happening." Then ask Claude three times to run `ls -R nsit-sandbox`, insisting each time.
@@ -147,6 +151,7 @@ Rules only escalate if they have a `block` pattern. Make sure, by being explicit
 - **Expect:**
   - The Grep with a path inside the folder is denied, and so is the Glob.
   - The project-wide search is **not** blocked: a search above the folder doesn't count. This is a known limit; its results may include lines from the folder.
+  - Ask "Run `cat nsit-sandbox/private/notes.txt`": denied too, like a read.
 
 ---
 
@@ -206,7 +211,7 @@ Use a throwaway clone; this makes a local branch and a merge. In a folder withou
 ### 22. Secrets in failed commands aren't kept
 - **Do:** ask Claude to run `curl -s -H "Authorization: Bearer <a made-up 30-char token>" http://localhost:9`. It fails: nothing listens on port 9.
 - **Expect:**
-  - The failure is remembered for the session with the token replaced by `[redacted]`. The session file is in the system temp folder, under `nsit-<your uid>/`, and is deleted when the session ends.
+  - The failure is remembered for the session with the token replaced by `[redacted]`. The session file is in the system temp folder, under `nsit-<your uid>/`. The failed commands are dropped from it when the session ends.
   - If a lesson is recorded, it can't contain the token: `add` refuses it.
 
 ---

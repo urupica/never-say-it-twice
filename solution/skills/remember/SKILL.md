@@ -33,8 +33,9 @@ nsit add --kind rule|decision|lesson --text "<one sentence, imperative>" --why "
   - free text: you retire it by hand when the condition is met
 - `--block`: use it for "never do X" rules where the action can be matched.
   - `Bash:<regex>` matches a command
-  - `Edit:<glob>` matches a file write
-  - `Read:<glob>` matches a file read, or a Grep or Glob search inside that area
+  - `Edit:<glob>` matches a file write there, also by a shell command (`>`, `rm`, `sed -i`, `mv`)
+  - `Read:<glob>` matches a file read, a Grep or Glob search, or a shell command naming a path inside that area
+  - `Content:<regex>` matches new text written by an edit: "never use moment.js" → `--block "Content:from ['\"]moment"`, "no console.log" → `--block "Content:console\.log\("`. Add `--scope` to limit it to some files.
 
   The first breaches are warned about. After 2 the action is blocked. Add `--strict` only if the user wants a hard block from the start.
 - Who and when are filled in automatically: the git user name and today's date. Add `--who` if someone else decided it.

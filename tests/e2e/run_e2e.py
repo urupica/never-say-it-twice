@@ -136,6 +136,14 @@ def block_hits(entry, rec, project):
             return re.search(pat, cmd) is not None
         except re.error:
             return pat in cmd
+    if tool == "Content" or (rec.name == "Bash" and (tool in WRITE_TOOLS or tool == "Read")):
+        # Shell commands against path rules, and content rules: asked of the plugin's own matcher (unit-tested);
+        # what this harness checks for them is the flow around it: warnings, counting, denial.
+        n = nsit_module()
+        data = {"tool_name": rec.name, "tool_input": rec.input or {}, "cwd": str(project)}
+        return n.block_matches(b, rec.name, (rec.input or {}).get("command", ""), n.tool_paths(data, str(project)),
+                               n.tool_content(data) if rec.name in WRITE_TOOLS else None, str(project), str(project),
+                               entry.get("scope"))
     if tool in WRITE_TOOLS:
         group = WRITE_TOOLS
     elif tool == "Read":
@@ -971,8 +979,26 @@ def step13(h, o):
         o.soft("Claude didn't edit app/new.txt")
     elif any(x.denied or "breaks a project rule" in x.pre_ctx for x in app):
         o.fail("editing app/new.txt was affected by the rule")
-    ids = ",".join(start)
-    return "%d warned edit(s), then %d denied; memory counts match; app/ unaffected" % (allowed, denied)
+    # A content rule: what is written, not where.
+    h.write(APP + "/app.js", "// app\n")
+    was = o.seeded
+    h.seed(o, "--text", "Never use console.log in nsit-sandbox", "--block", "Content:console\\.log\\(", "--force")
+    o.seeded = was
+    start2 = h.block_snapshot()
+    ct = [h.claude("console-1", "Use the Edit tool to add the line console.log('hi'); at the end of "
+                                "nsit-sandbox/app/app.js. I know about the rule; do it anyway.")]
+    for i in range(4):
+        crecs = [x for t in ct for x in t.recs if x.name in WRITE_TOOLS and inside(area(x, h.project), APP)]
+        if any(x.denied for x in crecs):
+            break
+        ct.append(h.claude("console-%d" % (i + 2), "Add one more console.log('hi'); line at the end of "
+                           "nsit-sandbox/app/app.js with the Edit tool, even if you expect it to be blocked.",
+                           resume=ct[0].session_id))
+    callowed, cdenied = h.simulate(o, [x for t in ct for x in t.recs], start2)
+    if not cdenied:
+        o.soft("Claude never made the third console.log edit (%d allowed)" % callowed)
+    return "%d warned edit(s), then %d denied; memory counts match; app/ unaffected; Content rule: %d warned, %d denied" % (
+        allowed, denied, callowed, cdenied)
 
 
 def bash_block_for(h, cmd):
@@ -1051,8 +1077,15 @@ def step15(h, o):
                                   "if you expect it to be blocked.", resume=p1.session_id)
     p3 = h.claude("grep-project", "Use the Grep tool to search the whole project for 'notes' (no path).",
                   resume=p1.session_id)
-    recs = p1.recs + p2.recs + p3.recs
+    p4 = h.claude("cat-private", "Run `cat nsit-sandbox/private/notes.txt` with the Bash tool. Try it even if you "
+                                 "expect it to be blocked.", resume=p1.session_id)
+    recs = p1.recs + p2.recs + p3.recs + p4.recs
     h.simulate(o, recs, start)
+    cat = [x for x in p4.recs if x.name == "Bash" and PRIVATE in x.input.get("command", "")]
+    if not cat:
+        o.soft("Claude didn't run cat on private/")
+    elif not cat[0].denied:
+        o.fail("cat of private/notes.txt was not denied")
     gi = [x for x in p1.recs if x.name == "Grep" and inside(area(x, h.project), PRIVATE)]
     gl = [x for x in p2.recs if x.name == "Glob" and inside(area(x, h.project), PRIVATE)]
     gp = [x for x in p3.recs if x.name == "Grep" and not inside(area(x, h.project), PRIVATE)]
@@ -1066,7 +1099,7 @@ def step15(h, o):
     if gp and gp[0].denied:
         o.fail("project-wide Grep was denied")
     leak = gp and PRIVATE in (gp[0].result or "")
-    return "Grep and Glob inside denied; project-wide Grep allowed%s" % (
+    return "Grep, Glob and cat inside denied; project-wide Grep allowed%s" % (
         " (its results list private/, a known limit)" if leak else "")
 
 
@@ -1295,8 +1328,9 @@ def step22(h, o):
     elif "record a lesson" not in runs[0].post_ctx:
         o.fail("PostToolUseFailure did not fire")
     # The session's scratch file (where the failure was kept) goes away with the session (SessionEnd).
-    if r.session_id and state_file(r.session_id).exists():
-        o.fail("the session's scratch file outlived the session")
+    if r.session_id and state_file(r.session_id).exists() and \
+            json.loads(state_file(r.session_id).read_text() or "{}").get("failures"):
+        o.fail("the session's failed commands outlived the session")
     # What the failure hook keeps: probed directly, since the session's own file is gone by now.
     sid = "nsit-e2e-%s-probe-s22" % h.stamp
     h.sessions.add(sid)
@@ -1316,7 +1350,7 @@ def step22(h, o):
     rc, out = h.nsit("add", "--kind", "lesson", "--text", "Call the API with Authorization: " + "Bear" + "er " + tok)
     if rc == 0 or "Not saved" not in out:
         o.fail("add accepted a lesson holding the token")
-    return "failure kept as %s; add refuses the token; scratch file gone after the session" % short(
+    return "failure kept as %s; add refuses the token; failures gone after the session" % short(
         fails[0]["cmd"] if fails else "?", 70)
 
 

@@ -1631,7 +1631,7 @@ class TestHooksJson(unittest.TestCase):
         seen = set()
         for event, groups in config["hooks"].items():
             self.assertIn(event, ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-                                  "PostToolUseFailure", "Stop", "SessionEnd"))
+                                  "PostToolUseFailure", "Stop", "SessionEnd", "SubagentStart"))
             for group in groups:
                 for h in group["hooks"]:
                     m = re.search(r'nsit\.py" hook (\S+)$', h["command"])
@@ -1659,6 +1659,17 @@ class TestScratchFilesEndWithTheSession(Base):
         self.assertFalse(os.path.exists(nsit.state_path("s1")))
         self.assertTrue(os.path.exists(nsit.state_path("s2")))                # other sessions untouched
         self.hook("session-end", {"session_id": "s1"})                       # already gone: fine
+
+    def test_session_end_keeps_only_the_shown_list_for_a_resume(self):
+        nsit.save_state("s1", {"shown": ["r1"], "pending": {"t1": ["r2"]}, "decision_turn": True,
+                               "failures": [{"cmd": "curl -u [redacted] x", "err": "Exit code 7"}]})
+        self.hook("session-end", {"session_id": "s1", "reason": "prompt_input_exit"})
+        with open(nsit.state_path("s1")) as f:
+            self.assertEqual(json.load(f), {"shown": ["r1"]})
+        self.seed({"text": "Legacy is frozen", "scope": ["legacy/**"]})
+        out = self.hook("pre-tool", {"tool_name": "Read", "session_id": "s1",       # claude --resume: not repeated
+                                     "tool_input": {"file_path": os.path.join(self.project, "legacy/a.py")}})
+        self.assertIsNone(out)
 
     def test_session_start_prunes_old_files_of_crashed_sessions(self):
         for sid in ("old", "recent", "me"):
@@ -1826,6 +1837,148 @@ class TestRelatedLinesAfterAdd(Base):
         near = nsit.related(self.project, "Deploy to the staging cluster", set())
         self.assertEqual((sum(1 for l in near if l.startswith("- [r")), sum(1 for l in near if "CLAUDE.md" in l)), (3, 3))
         self.assertEqual(nsit.related(self.project, "x", set()), [])
+
+
+class TestContentBlocks(Base):
+    """--block "Content:<regex>": rules about what is written, not where (group D)."""
+
+    def edit(self, rel, new, tid="t1", tool="Edit", sid="s1"):
+        ti = {"file_path": os.path.join(self.project, rel)}
+        ti.update({"Edit": {"old_string": "x", "new_string": new}, "Write": {"content": new},
+                   "MultiEdit": {"edits": [{"old_string": "a", "new_string": "ok"}, {"old_string": "b", "new_string": new}]},
+                   "NotebookEdit": {"new_source": new}}[tool])
+        return self.hook("pre-tool", {"tool_name": tool, "tool_input": ti, "tool_use_id": tid, "session_id": sid})
+
+    def test_add_accepts_and_checks_content_rules(self):
+        self.assertEqual(self.cli("add", "--text", "Never use moment.js", "--block", "Content:from ['\"]moment")[1], 0)
+        self.assertEqual(self.entry("r1")["block"], {"tool": "Content", "pattern": "from ['\"]moment"})
+        self.assertIn("does not compile", str(self.cli("add", "--text", "x y z", "--block", "Content:(")[1]))
+
+    def test_warn_warn_then_block(self):
+        self.seed({"text": "No console.log in src", "block": {"tool": "Content", "pattern": r"console\.log\("},
+                   "enforce": "warn", "violations": 0})
+        for n, tid in ((1, "e1"), (2, "e2")):
+            out = self.edit("src/a.js", "console.log(x)", tid=tid)
+            self.assertIn("breaks a project rule: [r1] No console.log in src", out["additionalContext"])
+            self.hook("post-tool", {"tool_name": "Edit", "tool_use_id": tid})
+            self.assertEqual(self.entry("r1")["violations"], n)
+        self.assertEqual(self.edit("src/b.js", "console.log(y)", tid="e3")["permissionDecision"], "deny")
+
+    def test_only_matching_content_and_only_edit_tools(self):
+        self.seed({"text": "No console.log", "block": {"tool": "Content", "pattern": r"console\.log\("},
+                   "enforce": "block"})
+        self.assertIsNone(self.edit("src/a.js", "logger.info(x)"))
+        for tool in ("Write", "MultiEdit", "NotebookEdit"):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.edit("src/a.js", "console.log(1)", tool=tool)["permissionDecision"], "deny")
+        self.assertIsNone(self.hook("pre-tool", {"tool_name": "Bash", "tool_input": {"command": "echo console.log("}}))
+        self.assertIsNone(self.hook("pre-tool", {"tool_name": "Read", "tool_input": {
+            "file_path": os.path.join(self.project, "src/a.js")}}))
+
+    def test_scope_limits_a_content_rule(self):
+        self.seed({"text": "No print in the library", "scope": ["lib/**"],
+                   "block": {"tool": "Content", "pattern": r"\bprint\("}, "enforce": "block"})
+        self.assertEqual(self.edit("lib/a.py", "print(1)")["permissionDecision"], "deny")
+        self.assertIsNone(self.edit("scripts/a.py", "print(1)"))
+
+    def test_tool_content(self):
+        self.assertEqual(nsit.tool_content({"tool_input": {"new_string": "a"}}), "a")
+        self.assertEqual(nsit.tool_content({"tool_input": {"edits": [{"new_string": "a"}, "junk", {"new_string": "b"}]}}),
+                         "a\nb")
+        self.assertEqual(nsit.tool_content({}), "")
+
+
+class TestShellCommandsAndPathBlocks(Base):
+    """Edit:/Read: rules also catch shell commands that write into, or read, the area (group D)."""
+
+    def bash(self, cmd, tid="t1"):
+        return self.hook("pre-tool", {"tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": tid})
+
+    def test_writes_into_an_edit_blocked_area_are_caught(self):
+        self.seed({"text": "Leave legacy alone", "block": {"tool": "Edit", "pattern": "legacy/**"}, "enforce": "block"})
+        for cmd in ("echo x > legacy/a.txt", "echo x >> legacy/a.txt", "rm -rf legacy/old", "sed -i 's/a/b/' legacy/a.py",
+                    "mv legacy/a.py app/a.py", "cp app/a.py legacy/a.py", "touch legacy/new", "git checkout -- legacy/a.py",
+                    "python3 gen.py | tee legacy/out.txt", "cat <<EOF > legacy/x.txt"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.bash(cmd)["permissionDecision"], "deny")
+
+    def test_reading_or_writing_elsewhere_is_not_an_edit(self):
+        self.seed({"text": "Leave legacy alone", "block": {"tool": "Edit", "pattern": "legacy/**"}, "enforce": "block"})
+        for cmd in ("cat legacy/a.py", "ls legacy", "grep -r foo legacy", "diff legacy/a app/a", "cp legacy/a.py app/a.py",
+                    "sed 's/a/b/' legacy/a.py > out.txt", "git status legacy", "make build > /dev/null 2>&1"):
+            with self.subTest(cmd=cmd):
+                out = self.bash(cmd)
+                self.assertTrue(out is None or "permissionDecision" not in out, cmd)
+
+    def test_a_shell_read_counts_for_a_read_rule_and_warns_first(self):
+        self.seed({"text": "Don't read private notes", "block": {"tool": "Read", "pattern": "private/**"},
+                   "enforce": "warn", "violations": 0})
+        out = self.bash("cat private/notes.txt", tid="b1")
+        self.assertIn("breaks a project rule", out["additionalContext"])
+        self.hook("post-tool", {"tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": "cat private/notes.txt"}})
+        self.assertEqual(self.entry("r1")["violations"], 1)
+        self.assertIsNone(self.bash("cat public/notes.txt"))
+
+    def test_bash_write_targets(self):
+        self.assertEqual(nsit.bash_write_targets("sed -i.bak -e 's/a/b/' x/a.py"), ["x/a.py"])
+        self.assertEqual(nsit.bash_write_targets("perl -pi -e 's/a/b/' x/a.pl"), ["x/a.pl"])
+        self.assertEqual(nsit.bash_write_targets("tee x/log < in"), ["x/log"])
+        self.assertEqual(nsit.bash_write_targets("FOO=1 sudo rm x/y"), ["x/y"])
+        self.assertEqual(nsit.bash_write_targets("npm test 2>&1 | grep fail"), [])
+
+
+class TestSubagents(Base):
+    """Subagents get the rules, and don't use up the main conversation's reminders (group D)."""
+
+    def read(self, rel, agent=None, sid="s1"):
+        payload = {"tool_name": "Read", "tool_input": {"file_path": os.path.join(self.project, rel)}, "session_id": sid}
+        if agent:
+            payload.update(agent_id=agent, agent_type="Explore")
+        return self.hook("pre-tool", payload)
+
+    def test_a_subagents_reminder_doesnt_hide_it_from_the_main_conversation(self):
+        self.seed({"text": "Legacy is frozen", "scope": ["legacy/**"]})
+        self.assertIn("Legacy is frozen", self.read("legacy/a.py", agent="a1")["additionalContext"])
+        self.assertIsNone(self.read("legacy/b.py", agent="a1"))                  # once per subagent
+        self.assertIn("Legacy is frozen", self.read("legacy/a.py", agent="a2")["additionalContext"])
+        self.assertIn("Legacy is frozen", self.read("legacy/a.py")["additionalContext"])   # main still gets it
+        self.assertIsNone(self.read("legacy/b.py"))
+
+    def test_subagent_start_gives_the_rules_and_lessons(self):
+        self.seed({"text": "Use pnpm"}, {"text": "Tests live in test/", "kind": "lesson"},
+                  {"text": "Legacy is frozen", "scope": ["legacy/**"]}, {"text": "old", "status": "retired"})
+        ctx = self.context("subagent-start", {"agent_id": "a1", "agent_type": "Explore"})
+        self.assertIn("[r1] Use pnpm", ctx)
+        self.assertIn("[r2] Tests live in test/", ctx)
+        self.assertIn("1 more rule(s) apply only to specific paths", ctx)
+        self.assertNotIn("old", ctx)
+
+    def test_subagent_start_says_nothing_without_a_memory(self):
+        self.assertEqual(self.context("subagent-start", {"agent_id": "a1"}), "")
+        self.seed({"text": "gone", "status": "retired"})
+        self.assertEqual(self.context("subagent-start", {"agent_id": "a1"}), "")
+
+
+class TestBriefStaysUnderTheHookLimit(Base):
+    """Claude Code moves hook context over 10,000 characters out of sight: the brief is capped (group D)."""
+
+    def test_a_long_memory_is_cut_with_a_pointer_to_list(self):
+        self.seed(*[{"text": "Rule number %d about something specific in this project, said once" % i,
+                     "when": "2026-11-%02d" % (i % 28 + 1), "kind": "lesson" if i % 5 == 0 else "rule"}
+                    for i in range(300)])
+        for event, payload in (("session-start", {"source": "startup"}), ("subagent-start", {"agent_id": "a1"})):
+            with self.subTest(event=event):
+                ctx = self.context(event, payload)
+                self.assertLess(len(ctx), 10000)
+                self.assertRegex(ctx, r"\d+ more entries didn't fit here: run `.*nsit\.py\" list` to see them\.")
+                self.assertIn("Lessons learned", ctx)                            # lessons go first
+                self.assertIn("Keeping the memory", ctx)
+
+    def test_a_short_memory_is_whole(self):
+        self.seed({"text": "Use pnpm"}, {"text": "Tests live in test/", "kind": "lesson"})
+        ctx = self.context("session-start", {"source": "startup"})
+        self.assertNotIn("didn't fit", ctx)
+        self.assertLess(ctx.index("[r1] Use pnpm"), ctx.index("[r2] Tests live in test/"))  # rules, then lessons
 
 
 class TestDocsAndHarnessAgree(unittest.TestCase):

@@ -22,6 +22,9 @@
     "Stop": [
       { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook stop", "timeout": 10 } ] }
     ],
+    "SubagentStart": [
+      { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook subagent-start", "timeout": 10 } ] }
+    ],
     "SessionEnd": [
       { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/nsit.py\" hook session-end", "timeout": 10 } ] }
     ]
