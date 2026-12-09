@@ -177,6 +177,7 @@ tests/e2e/                   end-to-end harness (headless Claude sessions)
 docs/try-it.md               hands-on guide: 25 things to try
 .claude-plugin/              marketplace entry pointing at solution/
 try-plugin                   run Claude on a project with only this plugin
+demo.tape, demo/setup.sh      the demo video: `vhs demo.tape` writes demo.mp4
 check                        pre-hand-in checks
 .worklog/                    the work log kept while building it
 ```
